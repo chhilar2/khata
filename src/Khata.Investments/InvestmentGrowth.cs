@@ -1,4 +1,4 @@
-namespace Khata.Application;
+namespace Khata.Investments;
 
 public enum CompoundingModel
 {

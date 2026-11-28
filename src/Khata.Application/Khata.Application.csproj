@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Khata.Domain\Khata.Domain.csproj" />
+    <ProjectReference Include="..\Khata.Investments\Khata.Investments.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

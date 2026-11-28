@@ -1,6 +1,7 @@
 using Khata.Api;
 using Khata.Application;
 using Khata.Infrastructure;
+using Khata.Investments;
 using Azure.Core;
 using Azure.Identity;
 using Microsoft.Azure.Functions.Worker.Builder;
@@ -54,11 +55,13 @@ builder.Services.AddSingleton<IManagedProfileStore>(services =>
         .GetContainer(settings.CosmosDatabase, "managed-profiles"),
         services.GetRequiredService<TimeProvider>());
 });
+builder.Services.AddSingleton(InvestmentTypeRegistry.Default);
 builder.Services.AddSingleton<IBalanceStore>(services =>
 {
     var settings = services.GetRequiredService<AuthSettings>();
     return new CosmosBalanceStore(services.GetRequiredService<CosmosClient>()
-        .GetContainer(settings.CosmosDatabase, "managed-profiles"), services.GetRequiredService<TimeProvider>());
+        .GetContainer(settings.CosmosDatabase, "managed-profiles"), services.GetRequiredService<TimeProvider>(),
+        services.GetRequiredService<InvestmentTypeRegistry>());
 });
 builder.Services.AddSingleton<AuthenticationService>();
 builder.Build().Run();

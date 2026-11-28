@@ -1,5 +1,6 @@
 using System.Net;
 using Khata.Application;
+using Khata.Investments;
 using Microsoft.Azure.Cosmos;
 using Newtonsoft.Json;
 using BalanceDocument = Khata.Infrastructure.CosmosManagedProfileStore.BalanceDocument;
@@ -7,8 +8,10 @@ using ProfileDocument = Khata.Infrastructure.CosmosManagedProfileStore.Document;
 
 namespace Khata.Infrastructure;
 
-public sealed class CosmosBalanceStore(Container container, TimeProvider clock) : IBalanceStore
+public sealed class CosmosBalanceStore(Container container, TimeProvider clock, InvestmentTypeRegistry? investmentTypes = null) : IBalanceStore
 {
+    private readonly InvestmentTypeRegistry investments = investmentTypes ?? InvestmentTypeRegistry.Default;
+
     internal sealed class LedgerDocument
     {
         public required string Id { get; set; }
@@ -41,15 +44,13 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock) 
         public required string ProfileId { get; set; }
         public required string BalanceId { get; set; }
         public string Kind { get; set; } = "investment";
-        public string InvestmentKind { get; set; } = "fixed-rate";
+        public string InvestmentType { get; set; } = "fixed-rate";
         public string State { get; set; } = "unfunded";
-        public decimal AnnualRatePercent { get; set; }
-        public string Compounding { get; set; } = "annually";
+        public string Terms { get; set; } = "";
         public long PrincipalCents { get; set; }
         public DateOnly? FundedOn { get; set; }
         public DateOnly? ClosedOn { get; set; }
         public long? ClosingValueCents { get; set; }
-        public string? MarketReference { get; set; }
         [JsonProperty("_etag", NullValueHandling = NullValueHandling.Ignore)]
         public string? ETag { get; set; }
     }
@@ -312,24 +313,17 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock) 
     }
 
     public async Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
-        InvestmentKind kind, decimal annualRatePercent, CompoundingModel compounding,
-        string? marketReference, string version, CancellationToken cancellationToken)
+        string type, string terms, string version, CancellationToken cancellationToken)
     {
-        if (!Enum.IsDefined(kind) || !Enum.IsDefined(compounding))
-            return new InvestmentWriteResult(InvestmentWriteStatus.ValidationFailed);
-        if (kind == InvestmentKind.FixedRate
-            && (!BalanceRules.IsPositiveAmount(annualRatePercent) && annualRatePercent != 0 ||
-                annualRatePercent is < 0 or > 100 || decimal.Round(annualRatePercent, 2) != annualRatePercent ||
-                !Enum.IsDefined(compounding)))
-            return new InvestmentWriteResult(InvestmentWriteStatus.ValidationFailed);
-        if (kind == InvestmentKind.MarketLinked && string.IsNullOrWhiteSpace(marketReference))
+        var investmentType = investments.FindValid(type, terms);
+        if (investmentType is null)
             return new InvestmentWriteResult(InvestmentWriteStatus.ValidationFailed);
 
         var partition = new PartitionKey(ownerId);
         var receiptId = "investment-request-" + requestId.ToString("N");
         var fingerprint = AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new
         {
-            balanceId, kind = kind.ToString(), annualRatePercent, compounding = compounding.ToString(), marketReference
+            balanceId, type = investmentType.Id, terms
         }));
         if (await ReadMutationReceipt(ownerId, receiptId, fingerprint, "investment", cancellationToken) is { } replay)
             return replay.Matches
@@ -350,10 +344,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock) 
         var doc = new InvestmentDocument
         {
             Id = Guid.NewGuid().ToString("N"), OwnerId = ownerId, ProfileId = profile.Resource.Id,
-            BalanceId = balanceId, InvestmentKind = kind == InvestmentKind.FixedRate ? "fixed-rate" : "market-linked",
-            State = "unfunded", AnnualRatePercent = annualRatePercent,
-            Compounding = compounding.ToString().ToLowerInvariant(),
-            MarketReference = kind == InvestmentKind.MarketLinked ? marketReference?.Trim() : null
+            BalanceId = balanceId, InvestmentType = investmentType.Id, State = "unfunded", Terms = terms
         };
         var receipt = new MutationReceipt
         {
@@ -658,7 +649,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock) 
             return Failure(TransitionStatus.ValidationFailed);
         if (destinationResponse.ETag != destinationVersion)
             return Failure(TransitionStatus.Conflict);
-        if (doc.State != "unfunded" || doc.InvestmentKind != "fixed-rate")
+        if (doc.State != "unfunded" || investments.FindValid(doc.InvestmentType, doc.Terms)?.CanFund != true)
             return Failure(TransitionStatus.ValidationFailed);
         if (balance.Resource.CashCents < amountCents)
             return Failure(TransitionStatus.InsufficientFunds);
@@ -759,16 +750,14 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock) 
         }
     }
 
-    private static Investment ToInvestment(InvestmentDocument doc, string? version)
+    private Investment ToInvestment(InvestmentDocument doc, string? version)
     {
-        if (string.IsNullOrEmpty(version) ||
-            !Enum.TryParse<InvestmentKind>(doc.InvestmentKind == "market-linked" ? "MarketLinked" : "FixedRate", out var kind) ||
-            !Enum.TryParse<InvestmentState>(doc.State, true, out var state) ||
-            !Enum.TryParse<CompoundingModel>(doc.Compounding, true, out var compounding))
+        if (string.IsNullOrEmpty(version) || !Enum.TryParse<InvestmentState>(doc.State, true, out var state) ||
+            investments.FindValid(doc.InvestmentType, doc.Terms) is null)
             throw new InvalidOperationException("The stored investment is invalid.");
-        return new Investment(doc.Id, doc.BalanceId, kind, state, doc.AnnualRatePercent,
-            compounding, doc.PrincipalCents / 100m, doc.FundedOn, doc.ClosedOn,
-            doc.ClosingValueCents.HasValue ? doc.ClosingValueCents.Value / 100m : null, version);
+        return new Investment(doc.Id, doc.BalanceId, doc.InvestmentType, state, doc.PrincipalCents / 100m,
+            doc.FundedOn, doc.ClosedOn, doc.ClosingValueCents.HasValue ? doc.ClosingValueCents.Value / 100m : null,
+            doc.Terms, version);
     }
 
     private static Gig ToGig(GigDocument doc, string? version)

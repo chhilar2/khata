@@ -1,4 +1,4 @@
-using Khata.Application;
+using Khata.Investments;
 
 namespace Khata.UnitTests;
 

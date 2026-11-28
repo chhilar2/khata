@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Khata.Application\Khata.Application.csproj" />
+    <ProjectReference Include="..\..\src\Khata.Investments\Khata.Investments.csproj" />
     <ProjectReference Include="..\..\src\Khata.Api\Khata.Api.csproj" />
   </ItemGroup>
 

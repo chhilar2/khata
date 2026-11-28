@@ -225,8 +225,10 @@ public class CosmosBalanceStoreTests
     private static InvestmentDocument Unfunded() => new()
     {
         Id = InvestmentId, OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId,
-        AnnualRatePercent = 5m, Compounding = "annually"
+        Terms = Terms
     };
+
+    private static readonly string Terms = Khata.Investments.FixedRateInvestmentType.Serialize(5m, Khata.Investments.CompoundingModel.Annually);
 
     [Fact]
     public async Task TransitionFundsInvestmentWithLedgerEntryAndFullOutcomeReceiptInOneBatch()
@@ -271,8 +273,8 @@ public class CosmosBalanceStoreTests
         funded.PrincipalCents = 2_500;
         funded.FundedOn = new DateOnly(2026, 1, 1);
         var snapshot = new TransitionResult(TransitionStatus.Updated, 75m, "snapshot",
-            Destination: new Investment(InvestmentId, BalanceId, InvestmentKind.FixedRate, InvestmentState.Active, 5m,
-                CompoundingModel.Annually, 25m, new DateOnly(2026, 1, 1), null, null, "snapshot"));
+            Destination: new Investment(InvestmentId, BalanceId, "fixed-rate", InvestmentState.Active, 25m,
+                new DateOnly(2026, 1, 1), null, null, Terms, "snapshot"));
         var receipt = new MutationReceipt
         {
             Id = "transition-request-" + RequestId.ToString("N"), OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId,

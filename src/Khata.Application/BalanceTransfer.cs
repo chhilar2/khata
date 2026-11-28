@@ -1,11 +1,11 @@
+using Khata.Investments;
+
 namespace Khata.Application;
 
 public enum InvestmentState { Unfunded, Active, Closed }
-public enum InvestmentKind { FixedRate, MarketLinked }
 
 public sealed record InvestmentPosition(
-    string Id, InvestmentKind Kind, InvestmentState State, decimal AnnualRatePercent,
-    CompoundingModel Compounding, decimal Principal, DateOnly? FundedOn,
+    string Id, string Type, string Terms, InvestmentState State, decimal Principal, DateOnly? FundedOn,
     DateOnly? ClosedOn = null, decimal? ClosingValue = null);
 
 public sealed record BalanceTransferResult(decimal Cash, InvestmentPosition? Source,
@@ -14,8 +14,9 @@ public sealed record BalanceTransferResult(decimal Cash, InvestmentPosition? Sou
 public static class BalanceTransfer
 {
     public static BalanceTransferResult Apply(decimal cash, InvestmentPosition? source,
-        InvestmentPosition? destination, decimal amount, DateOnly asOf)
+        InvestmentPosition? destination, decimal amount, DateOnly asOf, InvestmentTypeRegistry? registry = null)
     {
+        registry ??= InvestmentTypeRegistry.Default;
         if (!BalanceRules.IsPositiveAmount(amount))
             throw new ArgumentOutOfRangeException(nameof(amount));
         if (source is null && destination is null ||
@@ -26,9 +27,11 @@ public static class BalanceTransfer
             if (destination.State != InvestmentState.Unfunded || destination.Principal != 0 ||
                 destination.FundedOn is not null || destination.ClosedOn is not null || destination.ClosingValue is not null)
                 throw new InvalidOperationException("The destination investment is already funded.");
-            if (destination.Kind != InvestmentKind.FixedRate)
-                throw new InvalidOperationException("Market-linked investments are not available for funding.");
-            _ = InvestmentGrowth.Value(0m, destination.AnnualRatePercent, destination.Compounding, asOf, asOf);
+            var destinationType = registry.FindValid(destination.Type, destination.Terms);
+            if (destinationType is null)
+                throw new InvalidOperationException("The destination investment type is invalid.");
+            if (!destinationType.CanFund)
+                throw new InvalidOperationException("This investment type is not available for funding.");
         }
 
         if (source is null)
@@ -40,10 +43,12 @@ public static class BalanceTransfer
             if (source.State != InvestmentState.Active || source.FundedOn is null ||
                 !BalanceRules.IsPositiveAmount(source.Principal) || source.ClosedOn is not null || source.ClosingValue is not null)
                 throw new InvalidOperationException("The source investment is not active.");
-            if (source.Kind != InvestmentKind.FixedRate)
+            var sourceType = registry.FindValid(source.Type, source.Terms);
+            if (sourceType is null)
+                throw new InvalidOperationException("The source investment type is invalid.");
+            var valuation = sourceType.Value(source.Terms, source.Principal, source.FundedOn.Value, asOf);
+            if (valuation.Amount is not { } value)
                 throw new InvalidOperationException("The source investment value is unavailable.");
-            var value = InvestmentGrowth.Value(source.Principal, source.AnnualRatePercent,
-                source.Compounding, source.FundedOn.Value, asOf);
             if (value != amount)
                 throw new InvalidOperationException("The investment value changed; refresh before transferring.");
             source = source with { State = InvestmentState.Closed, ClosedOn = asOf, ClosingValue = value };

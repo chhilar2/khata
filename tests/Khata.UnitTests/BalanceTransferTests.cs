@@ -1,4 +1,5 @@
 using Khata.Application;
+using Khata.Investments;
 
 namespace Khata.UnitTests;
 
@@ -7,7 +8,7 @@ public class BalanceTransferTests
     private static readonly DateOnly Start = new(2023, 1, 1);
     private static readonly DateOnly End = new(2024, 1, 1);
     private static InvestmentPosition Unfunded(string id) =>
-        new(id, InvestmentKind.FixedRate, InvestmentState.Unfunded, 10m, CompoundingModel.Annually, 0m, null);
+        new(id, "fixed-rate", FixedRateInvestmentType.Serialize(10m, CompoundingModel.Annually), InvestmentState.Unfunded, 0m, null);
     private static InvestmentPosition Active(string id) =>
         Unfunded(id) with { State = InvestmentState.Active, Principal = 100m, FundedOn = Start };
 
@@ -40,7 +41,7 @@ public class BalanceTransferTests
         Assert.Throws<InvalidOperationException>(() => BalanceTransfer.Apply(10m, null, Unfunded("b"), 20m, End));
         Assert.Throws<InvalidOperationException>(() => BalanceTransfer.Apply(100m, null, Active("b"), 20m, End));
         Assert.Throws<InvalidOperationException>(() => BalanceTransfer.Apply(0m, Active("a"), Unfunded("a"), 110m, End));
-        var market = Unfunded("market") with { Kind = InvestmentKind.MarketLinked };
+        var market = Unfunded("market") with { Type = "market-linked", Terms = "{\"Reference\":\"VTI\"}" };
         Assert.Throws<InvalidOperationException>(() => BalanceTransfer.Apply(100m, null, market, 20m, End));
     }
 }

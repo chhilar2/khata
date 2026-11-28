@@ -26,6 +26,10 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
   are now connected to the balance store and API routes. Fixed-rate and
   market-linked investment terms are represented; market-linked funding and
   valuation remain unavailable.
+- Investment kinds, terms, growth and valuation live in the separate
+  `Khata.Investments` project behind `IInvestmentType`; the application and
+  store handle only generic investment state, type and opaque terms. See the
+  [module design](./investment-module-design.md).
 - The profile and investment pages use the selected Story design, with
   paginated investment, gig and ledger reads, independent errors and retries,
   and a link to profile editing and deletion. Current investment values and
@@ -59,7 +63,7 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
 - Frontend production build and mocked browser checks for profile and
   investment navigation, pagination, list retry, value availability and mobile
   layout (2026-11-27); no live Cosmos verification.
-- 83 unit tests passed; the .NET solution and frontend builds passed.
+- 91 unit tests passed; the .NET solution and frontend builds passed.
 - Added investment/gig persistence and API surfaces, profile routing and the
   initial profile balance/investment/gig page.
 - Mocked browser checks covered pending deletion and recovery after an

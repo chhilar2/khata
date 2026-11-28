@@ -134,8 +134,8 @@ function Investments({ balanceId, currency, detailed, profileId }) {
           {investment.state === 'active' && <p className="story-small">Current value unavailable</p>}
           {investment.state === 'closed' && investment.closingValue != null &&
             <p className="story-small">Closing value: {money(investment.closingValue, currency)}</p>}
-          {detailed && investment.kind === 'fixed-rate' && (
-            <p className="story-small">{investment.annualRatePercent}% annual rate · {label(investment.compounding)}</p>
+          {detailed && investment.kind === 'fixed-rate' && investment.terms && (
+            <p className="story-small">{investment.terms.annualRatePercent}% annual rate · {label(investment.terms.compounding)}</p>
           )}
         </li>
       ))}</ul>}

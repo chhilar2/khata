@@ -12,9 +12,8 @@ public sealed class InvalidBalanceContinuationException(Exception innerException
     : Exception("Invalid continuation token.", innerException);
 
 public sealed record Investment(
-    string Id, string BalanceId, InvestmentKind Kind, InvestmentState State,
-    decimal AnnualRatePercent, CompoundingModel Compounding, decimal Principal,
-    DateOnly? FundedOn, DateOnly? ClosedOn, decimal? ClosingValue, string Version);
+    string Id, string BalanceId, string Type, InvestmentState State, decimal Principal,
+    DateOnly? FundedOn, DateOnly? ClosedOn, decimal? ClosingValue, string Terms, string Version);
 
 public sealed record InvestmentPage(IReadOnlyList<Investment> Items, string? ContinuationToken);
 
@@ -49,8 +48,7 @@ public interface IBalanceStore
     Task<InvestmentPage?> ListInvestmentsAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
     Task<Investment?> GetInvestmentAsync(string ownerId, string balanceId, string investmentId, CancellationToken cancellationToken);
     Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
-        InvestmentKind kind, decimal annualRatePercent, CompoundingModel compounding,
-        string? marketReference, string version, CancellationToken cancellationToken);
+        string type, string terms, string version, CancellationToken cancellationToken);
     Task<GigPage?> ListGigsAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
     Task<Gig?> GetGigAsync(string ownerId, string balanceId, string gigId, CancellationToken cancellationToken);
     Task<GigWriteResult> CreateGigAsync(string ownerId, string balanceId, Guid requestId,

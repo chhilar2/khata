@@ -2,14 +2,18 @@ using System.Net;
 using System.Globalization;
 using System.Text.Json;
 using Khata.Application;
+using Khata.Investments;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Azure.Functions.Worker.Http;
 using Microsoft.Extensions.Configuration;
 
 namespace Khata.Api;
 
-public sealed class BalanceFunctions(AuthenticationService authentication, IBalanceStore balances, AuthSettings settings, IConfiguration configuration)
+public sealed class BalanceFunctions(AuthenticationService authentication, IBalanceStore balances, AuthSettings settings, IConfiguration configuration,
+    InvestmentTypeRegistry? registry = null)
 {
+    private readonly InvestmentTypeRegistry investmentTypes = registry ?? InvestmentTypeRegistry.Default;
+
     [Function("GetProfileBalance")]
     public async Task<HttpResponseData> GetProfileBalance(
         [HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "managed-profiles/{profileId}/balance")] HttpRequestData request,
@@ -244,25 +248,13 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             if (root.ValueKind != JsonValueKind.Object) return Response(request, HttpStatusCode.BadRequest);
             var kindText = root.TryGetProperty("kind", out var kindElement) && kindElement.ValueKind == JsonValueKind.String
                 ? kindElement.GetString() : null;
-            var kind = kindText?.ToLowerInvariant() switch
-            {
-                "fixed-rate" or "fixed" => InvestmentKind.FixedRate,
-                "market-linked" or "market" => InvestmentKind.MarketLinked,
-                _ => (InvestmentKind)99
-            };
-            decimal rate = 0;
-            var compounding = root.TryGetProperty("compounding", out var compElement) && compElement.ValueKind == JsonValueKind.String
-                ? ParseCompounding(compElement.GetString()) : CompoundingModel.Annually;
-            if (root.TryGetProperty("annualRatePercent", out var rateElement))
-            {
-                if (!rateElement.TryGetDecimal(out rate) && !(rateElement.ValueKind == JsonValueKind.String &&
-                    decimal.TryParse(rateElement.GetString(), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out rate)))
-                    return Response(request, HttpStatusCode.BadRequest);
-            }
-            var marketReference = root.TryGetProperty("marketReference", out var refElement) && refElement.ValueKind == JsonValueKind.String
-                ? refElement.GetString() : null;
-            var result = await balances.CreateInvestmentAsync(session.UserId, balanceId, requestId, kind, rate,
-                compounding, marketReference, version, cancellationToken);
+            var investmentType = investmentTypes.Find(kindText);
+            var terms = investmentType?.NormalizeRequest(root);
+            if (investmentType is null || terms is null)
+                return await JsonResponse(request, HttpStatusCode.BadRequest,
+                    new { error = "Investment details are invalid or unavailable." }, cancellationToken);
+            var result = await balances.CreateInvestmentAsync(session.UserId, balanceId, requestId,
+                investmentType.Id, terms, version, cancellationToken);
             if (result.Investment is not null)
             {
                 var status = result.Status == InvestmentWriteStatus.Created ? HttpStatusCode.Created : HttpStatusCode.OK;
@@ -480,29 +472,23 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         };
     }
 
-    private static CompoundingModel ParseCompounding(string? value) => value?.ToLowerInvariant() switch
+    private object FormatInvestment(Investment investment)
     {
-        "daily" => CompoundingModel.Daily,
-        "monthly" => CompoundingModel.Monthly,
-        "quarterly" => CompoundingModel.Quarterly,
-        "annual" or "annually" => CompoundingModel.Annually,
-        "simple" => CompoundingModel.Simple,
-        _ => (CompoundingModel)99
-    };
-
-    private static object FormatInvestment(Investment investment) => new
-    {
-        id = investment.Id, balanceId = investment.BalanceId,
-        kind = investment.Kind == InvestmentKind.FixedRate ? "fixed-rate" : "market-linked",
-        state = investment.State.ToString().ToLowerInvariant(),
-        annualRatePercent = investment.AnnualRatePercent.ToString("0.00", CultureInfo.InvariantCulture),
-        compounding = investment.Compounding.ToString().ToLowerInvariant(),
-        principal = Amount(investment.Principal),
-        fundedOn = investment.FundedOn?.ToString("yyyy-MM-dd"),
-        closedOn = investment.ClosedOn?.ToString("yyyy-MM-dd"),
-        closingValue = investment.ClosingValue.HasValue ? Amount(investment.ClosingValue.Value) : null,
-        version = investment.Version
-    };
+        var body = new Dictionary<string, object?>
+        {
+            ["id"] = investment.Id, ["balanceId"] = investment.BalanceId, ["kind"] = investment.Type,
+            ["state"] = investment.State.ToString().ToLowerInvariant(),
+            ["principal"] = Amount(investment.Principal),
+            ["fundedOn"] = investment.FundedOn?.ToString("yyyy-MM-dd"),
+            ["closedOn"] = investment.ClosedOn?.ToString("yyyy-MM-dd"),
+            ["closingValue"] = investment.ClosingValue.HasValue ? Amount(investment.ClosingValue.Value) : null,
+            ["version"] = investment.Version
+        };
+        var terms = investmentTypes.FindValid(investment.Type, investment.Terms)?.Describe(investment.Terms)
+            ?? throw new InvalidOperationException("The stored investment is invalid.");
+        body["terms"] = terms;
+        return body;
+    }
 
     private static object FormatGig(Gig gig) => new
     {
