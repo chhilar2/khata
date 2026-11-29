@@ -158,6 +158,7 @@ function AccountPage({ session, signOut, signingOut }) {
 }
 
 function App() {
+  const localDevelopmentLogin = import.meta.env.VITE_LOCAL_AUTH === 'true';
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(
@@ -225,7 +226,20 @@ function App() {
     try {
       const start = await fetch('/api/auth/google/start', { method: 'POST' });
       if (!start.ok) throw new Error('Unable to start sign-in');
-      const { state, nonce, clientId } = await start.json();
+      const { state, nonce, clientId, localLoginEnabled: apiLocalLoginEnabled } = await start.json();
+      if ((apiLocalLoginEnabled === true) !== localDevelopmentLogin) {
+        throw new Error('Local sign-in mode does not match the API configuration');
+      }
+      if (localDevelopmentLogin) {
+        const response = await fetch('/api/auth/google/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state, credential: `local-development:${nonce}` }),
+        });
+        if (!response.ok) throw new Error('Unable to complete local sign-in');
+        window.location.assign('/portal');
+        return;
+      }
       if (!window.google?.accounts?.id) {
         await new Promise((resolve, reject) => {
           const script = document.createElement('script');
@@ -261,7 +275,9 @@ function App() {
       window.google.accounts.id.renderButton(googleButton.current, { type: 'standard', theme: 'outline', size: 'large' });
       setGoogleReady(true);
     } catch {
-      setError('Unable to start Google sign-in. Please try again later.');
+      setError(localDevelopmentLogin
+        ? 'Unable to sign in with the local test parent. Check the local API settings and try again.'
+        : 'Unable to start Google sign-in. Please try again later.');
     } finally {
       setPreparingLogin(false);
     }
@@ -283,7 +299,7 @@ function App() {
       <main>
         {error && <p className="notice wrap" role="alert">{error}</p>}
         {(isProfile || isInvestments) && session ? (
-          <ProfileStoryPage profileId={profileId} investmentsPage={isInvestments} />
+          <ProfileStoryPage profileId={profileId} investmentsPage={isInvestments} session={session} />
         ) : isProfiles && session ? (
           <ManagedProfilesPage session={session} />
         ) : isAccount && session ? (
@@ -317,7 +333,7 @@ function App() {
                     <a className="button" href="/portal">Go to your portal <span aria-hidden="true">→</span></a>
                   ) : !googleReady && (
                     <button className="button" onClick={prepareLogin} disabled={preparingLogin}>
-                      {preparingLogin ? 'Preparing sign-in...' : 'Continue with Google'}
+                      {preparingLogin ? 'Preparing sign-in...' : localDevelopmentLogin ? 'Sign in as local test parent' : 'Continue with Google'}
                     </button>
                   )}
                   <div ref={googleButton} />

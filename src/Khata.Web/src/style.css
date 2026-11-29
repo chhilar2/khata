@@ -131,6 +131,14 @@ h1 span { color: #e59a4c; }
 .story-list { list-style: none; margin: 1rem 0 0; padding: 0; }
 .story-list li { padding: .8rem 0; border-top: 1px solid #edf0ea; }
 .story-list li p { margin: .25rem 0 0; }
+.story-investment-values { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; margin: .8rem 0 0; }
+.story-investment-values div { padding: .7rem; border-radius: .7rem; background: #f4f8f2; }
+.story-investment-values dt { color: #66776a; font-size: .75rem; }
+.story-investment-values dd { margin: .25rem 0 0; font-weight: 700; }
+.story-record { margin-top: 1.2rem; padding: 1.2rem; border-radius: 1rem; background: #f4f8f2; }
+.story-record h3 { margin: 0 0 .7rem; }
+.story-record-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin: 1rem 0; }
+.story-record-fields select { width: 100%; padding: .8rem; border: 1px solid #ccd9ce; border-radius: .6rem; background: white; font: inherit; }
 .story-link { border: 0; padding: .35rem 0; background: transparent; color: #315b43; font: inherit; font-size: .85rem; font-weight: 700; cursor: pointer; }
 .story-link:hover { text-decoration: underline; }
 .story-link:disabled { opacity: .6; cursor: wait; }
@@ -171,6 +179,7 @@ h1 span { color: #e59a4c; }
   .footer-inner { flex-direction: column; }
   .story-heading { align-items: flex-start; flex-direction: column; }
   .story-grid { grid-template-columns: 1fr; gap: 0; }
+  .story-record-fields { grid-template-columns: 1fr; }
   .story-balance { gap: .9rem; }
   .story-balance > div + div { padding-left: .9rem; }
 }

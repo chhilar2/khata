@@ -13,11 +13,12 @@ public sealed class InvalidBalanceContinuationException(Exception innerException
 
 public sealed record Investment(
     string Id, string BalanceId, string Type, InvestmentState State, decimal Principal,
-    DateOnly? FundedOn, DateOnly? ClosedOn, decimal? ClosingValue, string Terms, string Version);
+    DateOnly? FundedOn, DateOnly? ClosedOn, decimal? ClosingValue, string Terms, string Version,
+    string? Origin = null, DateTimeOffset? RecordedAt = null);
 
 public sealed record InvestmentPage(IReadOnlyList<Investment> Items, string? ContinuationToken);
 
-public enum InvestmentWriteStatus { Created, Missing, Conflict, ValidationFailed, MarketLinkedUnavailable, ReceiptLimitReached }
+public enum InvestmentWriteStatus { Created, Replayed, Missing, Conflict, ValidationFailed, MarketLinkedUnavailable, ReceiptLimitReached }
 public sealed record InvestmentWriteResult(InvestmentWriteStatus Status, Investment? Investment = null);
 
 public sealed record Gig(
@@ -49,6 +50,8 @@ public interface IBalanceStore
     Task<Investment?> GetInvestmentAsync(string ownerId, string balanceId, string investmentId, CancellationToken cancellationToken);
     Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
         string type, string terms, string version, CancellationToken cancellationToken);
+    Task<InvestmentWriteResult> RecordHistoricalInvestmentAsync(string ownerId, string balanceId, Guid requestId,
+        string terms, decimal principal, DateOnly startDate, string version, CancellationToken cancellationToken);
     Task<GigPage?> ListGigsAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
     Task<Gig?> GetGigAsync(string ownerId, string balanceId, string gigId, CancellationToken cancellationToken);
     Task<GigWriteResult> CreateGigAsync(string ownerId, string balanceId, Guid requestId,

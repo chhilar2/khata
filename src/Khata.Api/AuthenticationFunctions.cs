@@ -24,7 +24,13 @@ public sealed class AuthenticationFunctions(AuthenticationService authentication
         var response = request.CreateResponse(HttpStatusCode.OK);
         response.Headers.Add("Cache-Control", "no-store");
         SetCookie(response, FlowCookie, start.BrowserBinding, 600);
-        await response.WriteAsJsonAsync(new { clientId = settings.GoogleClientId, state = start.State, nonce = start.Nonce }, cancellationToken);
+        await response.WriteAsJsonAsync(new
+        {
+            clientId = settings.GoogleClientId,
+            state = start.State,
+            nonce = start.Nonce,
+            localLoginEnabled = settings.LocalLoginEnabled
+        }, cancellationToken);
         return response;
     }
 
@@ -62,7 +68,7 @@ public sealed class AuthenticationFunctions(AuthenticationService authentication
         }
         catch (SecurityTokenException)
         {
-            logger.LogWarning("Google sign-in failed because the identity token was invalid.");
+            logger.LogWarning("Sign-in failed because the identity token was invalid.");
         }
         catch (HttpRequestException)
         {

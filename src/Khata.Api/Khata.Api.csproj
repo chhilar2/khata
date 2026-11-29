@@ -10,6 +10,9 @@
     <PackageReference Include="Microsoft.Azure.Functions.Worker.Extensions.Http" Version="3.3.0" />
   </ItemGroup>
   <ItemGroup>
+    <None Update="local.settings*.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../Khata.Application/Khata.Application.csproj" />
     <ProjectReference Include="../Khata.Infrastructure/Khata.Infrastructure.csproj" />
   </ItemGroup>

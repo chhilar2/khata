@@ -1,6 +1,6 @@
 # Profile balances, investments and gigs: progress
 
-Status as of 2026-11-27: **in progress; not ready to enable or deploy as a
+Status as of 2026-11-29: **in progress; not ready to enable or deploy as a
 complete feature**. See the [feature design](./profile-investments-and-gigs-design.md)
 and [deployment guidance](../Deployment/code-deployment-design.md).
 
@@ -32,10 +32,42 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
   [module design](./investment-module-design.md).
 - The profile and investment pages use the selected Story design, with
   paginated investment, gig and ledger reads, independent errors and retries,
-  and a link to profile editing and deletion. Current investment values and
-  growth are unavailable; no mock chart or financial write controls are shown.
+  and a link to profile editing and deletion. Available individual investment
+  values and growth are shown with their valuation dates; aggregate values
+  remain unavailable. A gated form can record already-funded historical
+  investments; the guided create-and-fund flow is not yet available.
 
 ## Remaining work
+
+### Investment creation and growth experience
+
+See the [investment experience design](./investment-experience-design.md).
+The selected UX direction is **Option A: Story garden**.
+These tasks are not complete and do not authorize enabling financial writes.
+
+- [ ] **Partially implemented:** Owner-scoped investment reads now return
+  server-calculated values, growth and UTC valuation dates, or an explicit
+  unavailable reason for unsupported valuation, invalid funding details and
+  calculation overflow. Closed records retain their separate closing value.
+  Complete validation and integration of valuation responses.
+- [ ] Provide complete investment totals and net worth across all pages, or
+  report them unavailable when any required value cannot be calculated.
+- [ ] **Partially implemented:** The gated historical-record API creates an
+  idempotent opening position with principal, start date, origin and recording
+  time without modifying cash or fabricating a transfer. The conditional batch
+  includes the profile deletion guard and a receipt. Verify against Cosmos,
+  including concurrent writes, deletion races and lifetime receipt handling.
+- [ ] **Partially implemented:** A gated historical-recording form includes
+  validation, review and same-request retry for unknown outcomes. Complete the
+  guided create-and-fund flow and verify accessibility and mobile layouts.
+- [ ] Handle separate create/fund operations, unknown outcomes, safe retries,
+  stale versions and recovery of the same unfunded investment.
+- [ ] **Partially implemented:** Show individual values, growth, valuation
+  dates, historical origin and unavailable states in the profile and investment
+  views. Complete the remaining Option A experience.
+- [ ] Verify owner isolation, date and rate boundaries, rounding, paging,
+  unchanged cash for historical records, retries, concurrent writes,
+  deletion races and the complete local end-to-end flows.
 
 1. **Partially implemented:** Implement and complete investment and gig persistence and APIs under
    `/api/balances/{balanceId}`, including pagination, versions and validation.
@@ -60,6 +92,14 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
 
 ## Last verification
 
+- 104 unit tests passed; mocked browser checks cover historical recording,
+  unchanged cash, retry after an unknown outcome and mobile validation
+  (2026-11-29). Aggregate valuation and
+  guided create-and-fund remain unimplemented; no live Cosmos verification for
+  these changes.
+- Frontend production build and mocked browser checks for available and
+  unavailable values, older API responses, closed investments and mobile
+  layout (2026-11-29).
 - Frontend production build and mocked browser checks for profile and
   investment navigation, pagination, list retry, value availability and mobile
   layout (2026-11-27); no live Cosmos verification.

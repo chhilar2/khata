@@ -10,9 +10,10 @@ using Microsoft.Extensions.Configuration;
 namespace Khata.Api;
 
 public sealed class BalanceFunctions(AuthenticationService authentication, IBalanceStore balances, AuthSettings settings, IConfiguration configuration,
-    InvestmentTypeRegistry? registry = null)
+    InvestmentTypeRegistry? registry = null, TimeProvider? clock = null)
 {
     private readonly InvestmentTypeRegistry investmentTypes = registry ?? InvestmentTypeRegistry.Default;
+    private readonly TimeProvider timeProvider = clock ?? TimeProvider.System;
 
     [Function("GetProfileBalance")]
     public async Task<HttpResponseData> GetProfileBalance(
@@ -213,9 +214,10 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         if (!IsId(balanceId)) return Response(request, HttpStatusCode.NotFound);
         var page = await balances.ListInvestmentsAsync(session.UserId, balanceId,
             request.Query.GetValues("continuationToken")?.FirstOrDefault(), cancellationToken);
+        var asOf = DateOnly.FromDateTime(timeProvider.GetUtcNow().UtcDateTime);
         return page is null ? Response(request, HttpStatusCode.NotFound)
             : await JsonResponse(request, HttpStatusCode.OK,
-                new { items = page.Items.Select(FormatInvestment).ToArray(), continuationToken = page.ContinuationToken }, cancellationToken);
+                new { items = page.Items.Select(item => FormatInvestment(item, asOf)).ToArray(), continuationToken = page.ContinuationToken }, cancellationToken);
     }
 
     [Function("GetBalanceInvestment")]
@@ -255,28 +257,72 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
                     new { error = "Investment details are invalid or unavailable." }, cancellationToken);
             var result = await balances.CreateInvestmentAsync(session.UserId, balanceId, requestId,
                 investmentType.Id, terms, version, cancellationToken);
-            if (result.Investment is not null)
-            {
-                var status = result.Status == InvestmentWriteStatus.Created ? HttpStatusCode.Created : HttpStatusCode.OK;
-                var response = await JsonResponse(request, status, FormatInvestment(result.Investment), cancellationToken);
-                response.Headers.Add("Location", $"/api/balances/{balanceId}/investments/{result.Investment.Id}");
-                return response;
-            }
-            return result.Status switch
-            {
-                InvestmentWriteStatus.Missing => Response(request, HttpStatusCode.NotFound),
-                InvestmentWriteStatus.Conflict => Response(request, HttpStatusCode.Conflict),
-                InvestmentWriteStatus.ReceiptLimitReached => await JsonResponse(request, HttpStatusCode.Conflict, new { error = "The profile has reached its financial receipt limit." }, cancellationToken),
-                InvestmentWriteStatus.ValidationFailed or InvestmentWriteStatus.MarketLinkedUnavailable =>
-                    await JsonResponse(request, HttpStatusCode.BadRequest,
-                        new { error = "Investment details are invalid or unavailable." }, cancellationToken),
-                _ => Response(request, HttpStatusCode.BadRequest)
-            };
+            return await InvestmentResponse(request, balanceId, result, cancellationToken);
         }
         catch (JsonException)
         {
             return Response(request, HttpStatusCode.BadRequest);
         }
+    }
+
+    [Function("RecordHistoricalInvestment")]
+    public async Task<HttpResponseData> RecordHistoricalInvestment(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "balances/{balanceId}/investments/historical")] HttpRequestData request,
+        string balanceId, CancellationToken cancellationToken)
+    {
+        var session = await Session(request, cancellationToken);
+        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
+        if (!AuthorizedWrite(request) || !FinancialWritesEnabled()) return Response(request, HttpStatusCode.Forbidden);
+        var version = Version(request);
+        if (version is null || !Guid.TryParseExact(AuthenticationFunctions.Header(request, "Idempotency-Key"), "D", out var requestId))
+            return Response(request, HttpStatusCode.BadRequest);
+        try
+        {
+            using var json = JsonDocument.Parse(await ReadJson(request, cancellationToken));
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("principal", out var principalElement) ||
+                !TryAmount(principalElement, out var principal) || !FinancialAmounts.TryCents(principal, out _) ||
+                !root.TryGetProperty("startDate", out var dateElement) || dateElement.ValueKind != JsonValueKind.String ||
+                !DateOnly.TryParseExact(dateElement.GetString(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var startDate) ||
+                startDate > DateOnly.FromDateTime(timeProvider.GetUtcNow().UtcDateTime) ||
+                !root.TryGetProperty("annualRatePercent", out _) || !root.TryGetProperty("compounding", out _))
+                return await JsonResponse(request, HttpStatusCode.BadRequest,
+                    new { error = "Enter a valid principal, start date, rate and compounding." }, cancellationToken);
+            var terms = investmentTypes.Find("fixed-rate")?.NormalizeRequest(root);
+            if (terms is null)
+                return await JsonResponse(request, HttpStatusCode.BadRequest,
+                    new { error = "Investment details are invalid or unavailable." }, cancellationToken);
+            var result = await balances.RecordHistoricalInvestmentAsync(session.UserId, balanceId, requestId,
+                terms, principal, startDate, version, cancellationToken);
+            return await InvestmentResponse(request, balanceId, result, cancellationToken);
+        }
+        catch (JsonException)
+        {
+            return Response(request, HttpStatusCode.BadRequest);
+        }
+    }
+
+    private async Task<HttpResponseData> InvestmentResponse(HttpRequestData request, string balanceId,
+        InvestmentWriteResult result, CancellationToken cancellationToken)
+    {
+        if (result.Investment is not null)
+        {
+            var status = result.Status == InvestmentWriteStatus.Created ? HttpStatusCode.Created : HttpStatusCode.OK;
+            var response = await JsonResponse(request, status, FormatInvestment(result.Investment), cancellationToken);
+            response.Headers.Add("Location", $"/api/balances/{balanceId}/investments/{result.Investment.Id}");
+            return response;
+        }
+        return result.Status switch
+        {
+            InvestmentWriteStatus.Missing => Response(request, HttpStatusCode.NotFound),
+            InvestmentWriteStatus.Conflict => Response(request, HttpStatusCode.Conflict),
+            InvestmentWriteStatus.ReceiptLimitReached => await JsonResponse(request, HttpStatusCode.Conflict, new { error = "The profile has reached its financial receipt limit." }, cancellationToken),
+            InvestmentWriteStatus.ValidationFailed or InvestmentWriteStatus.MarketLinkedUnavailable =>
+                await JsonResponse(request, HttpStatusCode.BadRequest,
+                    new { error = "Investment details are invalid or unavailable." }, cancellationToken),
+            _ => throw new InvalidOperationException("The investment write result is invalid.")
+        };
     }
 
     [Function("ListBalanceGigs")]
@@ -472,7 +518,10 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         };
     }
 
-    private object FormatInvestment(Investment investment)
+    private object FormatInvestment(Investment investment) =>
+        FormatInvestment(investment, DateOnly.FromDateTime(timeProvider.GetUtcNow().UtcDateTime));
+
+    private object FormatInvestment(Investment investment, DateOnly asOf)
     {
         var body = new Dictionary<string, object?>
         {
@@ -480,13 +529,46 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             ["state"] = investment.State.ToString().ToLowerInvariant(),
             ["principal"] = Amount(investment.Principal),
             ["fundedOn"] = investment.FundedOn?.ToString("yyyy-MM-dd"),
+            ["origin"] = investment.Origin, ["recordedAt"] = investment.RecordedAt,
             ["closedOn"] = investment.ClosedOn?.ToString("yyyy-MM-dd"),
             ["closingValue"] = investment.ClosingValue.HasValue ? Amount(investment.ClosingValue.Value) : null,
             ["version"] = investment.Version
         };
-        var terms = investmentTypes.FindValid(investment.Type, investment.Terms)?.Describe(investment.Terms)
+        var type = investmentTypes.FindValid(investment.Type, investment.Terms)
             ?? throw new InvalidOperationException("The stored investment is invalid.");
-        body["terms"] = terms;
+        body["terms"] = type.Describe(investment.Terms);
+        decimal? value = null;
+        DateOnly? valuationDate = null;
+        string? reason = null;
+        if (investment.State == InvestmentState.Unfunded)
+            reason = "This investment is not funded.";
+        else if (investment.FundedOn is null || investment.FundedOn > asOf ||
+                 !BalanceRules.IsPositiveAmount(investment.Principal))
+            reason = "The investment's funding details cannot be valued.";
+        else if (investment.State == InvestmentState.Closed)
+            reason = "This investment is closed; see its recorded closing value.";
+        else if (investment.State == InvestmentState.Active && investment.ClosedOn is null && investment.ClosingValue is null)
+        {
+            try
+            {
+                value = type.Value(investment.Terms, investment.Principal, investment.FundedOn.Value, asOf).Amount;
+                if (value is null)
+                    reason = "Valuation is unavailable for this investment type.";
+                else
+                    valuationDate = asOf;
+            }
+            catch (OverflowException)
+            {
+                reason = "The calculated value exceeds the supported range.";
+            }
+        }
+        else
+            reason = "The investment state cannot be valued.";
+        body["valuationAvailable"] = value.HasValue;
+        body["currentValue"] = value.HasValue ? Amount(value.Value) : null;
+        body["growth"] = value.HasValue ? Amount(value.Value - investment.Principal) : null;
+        body["valuationAsOf"] = valuationDate?.ToString("yyyy-MM-dd");
+        body["valuationUnavailableReason"] = reason;
         return body;
     }
 
@@ -527,11 +609,12 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
 
     private static string Amount(decimal value) => value.ToString("0.00", CultureInfo.InvariantCulture);
 
-    private static object Format(Balance balance) => new
+    private object Format(Balance balance) => new
     {
         id = balance.Id, profileId = balance.ProfileId, currency = balance.Currency,
         cash = Amount(balance.Cash), netWorth = (string?)null,
         netWorthAvailable = false, valuationUnavailableReason = "Investment valuation is not available yet.",
+        financialWritesEnabled = FinancialWritesEnabled(),
         version = balance.Version
     };
 

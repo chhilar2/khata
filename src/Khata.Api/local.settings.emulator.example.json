@@ -1,0 +1,17 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "AzureFunctionsWebHost__hostid": "khata-local-developer",
+    "AZURE_FUNCTIONS_ENVIRONMENT": "Development",
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
+    "Auth__Origin": "http://localhost:5173",
+    "Auth__GoogleClientId": "",
+    "Auth__CredentialSource": "Emulator",
+    "Auth__LocalLoginEnabled": "true",
+    "Cosmos__Endpoint": "https://localhost:8081/",
+    "Cosmos__Database": "khata-local",
+    "Cosmos__Container": "authentication",
+    "FinancialFeatures__Enabled": "true"
+  }
+}

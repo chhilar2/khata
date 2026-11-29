@@ -21,6 +21,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Khata.Api", "src\Khata.Api\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Khata.Investments", "src\Khata.Investments\Khata.Investments.csproj", "{12823322-D44A-436E-8F08-F1C1AABC2FE6}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Khata.LocalEndToEndTests", "tests\Khata.LocalEndToEndTests\Khata.LocalEndToEndTests.csproj", "{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -115,6 +117,18 @@ Global
 		{12823322-D44A-436E-8F08-F1C1AABC2FE6}.Release|x64.Build.0 = Release|Any CPU
 		{12823322-D44A-436E-8F08-F1C1AABC2FE6}.Release|x86.ActiveCfg = Release|Any CPU
 		{12823322-D44A-436E-8F08-F1C1AABC2FE6}.Release|x86.Build.0 = Release|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Debug|x64.Build.0 = Debug|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Debug|x86.Build.0 = Debug|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Release|x64.ActiveCfg = Release|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Release|x64.Build.0 = Release|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Release|x86.ActiveCfg = Release|Any CPU
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -127,5 +141,6 @@ Global
 		{9476CEBA-3FB8-4706-BE8E-1876FE1B416A} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{58E9964D-14F3-4359-8A1C-5ECAA1C49D8E} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{12823322-D44A-436E-8F08-F1C1AABC2FE6} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{2FE81FD0-66BC-46AF-8A9C-D16650A2833B} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal

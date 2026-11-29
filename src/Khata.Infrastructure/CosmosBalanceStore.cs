@@ -51,6 +51,10 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         public DateOnly? FundedOn { get; set; }
         public DateOnly? ClosedOn { get; set; }
         public long? ClosingValueCents { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public string? Origin { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public DateTimeOffset? RecordedAt { get; set; }
         [JsonProperty("_etag", NullValueHandling = NullValueHandling.Ignore)]
         public string? ETag { get; set; }
     }
@@ -312,19 +316,34 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         }
     }
 
-    public async Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
-        string type, string terms, string version, CancellationToken cancellationToken)
+    public Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
+        string type, string terms, string version, CancellationToken cancellationToken) =>
+        CreateInvestmentCoreAsync(ownerId, balanceId, requestId, type, terms, version, null, null, cancellationToken);
+
+    public Task<InvestmentWriteResult> RecordHistoricalInvestmentAsync(string ownerId, string balanceId, Guid requestId,
+        string terms, decimal principal, DateOnly startDate, string version, CancellationToken cancellationToken) =>
+        CreateInvestmentCoreAsync(ownerId, balanceId, requestId, "fixed-rate", terms, version, principal, startDate, cancellationToken);
+
+    private async Task<InvestmentWriteResult> CreateInvestmentCoreAsync(string ownerId, string balanceId, Guid requestId,
+        string type, string terms, string version, decimal? principal, DateOnly? startDate, CancellationToken cancellationToken)
     {
         var investmentType = investments.FindValid(type, terms);
         if (investmentType is null)
             return new InvestmentWriteResult(InvestmentWriteStatus.ValidationFailed);
 
+        var recordedAt = clock.GetUtcNow();
+        long principalCents = 0;
+        if (principal.HasValue && (!startDate.HasValue || startDate > DateOnly.FromDateTime(recordedAt.UtcDateTime) ||
+                                   !FinancialAmounts.TryCents(principal.Value, out principalCents)))
+            return new InvestmentWriteResult(InvestmentWriteStatus.ValidationFailed);
+
         var partition = new PartitionKey(ownerId);
         var receiptId = "investment-request-" + requestId.ToString("N");
-        var fingerprint = AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new
-        {
-            balanceId, type = investmentType.Id, terms
-        }));
+        var fingerprint = principal.HasValue
+            ? AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new
+                { balanceId, type = investmentType.Id, terms, origin = "historical", principalCents, startDate }))
+            : AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new
+                { balanceId, type = investmentType.Id, terms }));
         if (await ReadMutationReceipt(ownerId, receiptId, fingerprint, "investment", cancellationToken) is { } replay)
             return replay.Matches
                 ? await ReplayInvestment(replay.Receipt, ownerId, balanceId, cancellationToken)
@@ -336,15 +355,23 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         var profile = await ReadProfile(ownerId, balance.Resource.ProfileId, cancellationToken);
         if (profile is null || profile.Resource.Deleting || profile.Resource.BalanceId != balanceId)
             return new InvestmentWriteResult(InvestmentWriteStatus.Missing);
-        if (balance.ETag != version || balance.Resource.Currency != "USD")
-            return new InvestmentWriteResult(InvestmentWriteStatus.Conflict);
-        if (balance.Resource.ReceiptCount >= ReceiptLimit)
-            return new InvestmentWriteResult(InvestmentWriteStatus.ReceiptLimitReached);
+        if (balance.ETag != version || balance.Resource.Currency != "USD" || balance.Resource.ReceiptCount >= ReceiptLimit)
+        {
+            if (await ReadMutationReceipt(ownerId, receiptId, fingerprint, "investment", cancellationToken) is { } committed)
+                return committed.Matches
+                    ? await ReplayInvestment(committed.Receipt, ownerId, balanceId, cancellationToken)
+                    : new InvestmentWriteResult(InvestmentWriteStatus.Conflict);
+            return new InvestmentWriteResult(balance.ETag != version || balance.Resource.Currency != "USD"
+                ? InvestmentWriteStatus.Conflict : InvestmentWriteStatus.ReceiptLimitReached);
+        }
 
         var doc = new InvestmentDocument
         {
             Id = Guid.NewGuid().ToString("N"), OwnerId = ownerId, ProfileId = profile.Resource.Id,
-            BalanceId = balanceId, InvestmentType = investmentType.Id, State = "unfunded", Terms = terms
+            BalanceId = balanceId, InvestmentType = investmentType.Id,
+            State = principal.HasValue ? "active" : "unfunded", Terms = terms,
+            PrincipalCents = principalCents, FundedOn = startDate,
+            Origin = principal.HasValue ? "historical" : null, RecordedAt = principal.HasValue ? recordedAt : null
         };
         var receipt = new MutationReceipt
         {
@@ -719,7 +746,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         var current = await GetInvestmentAsync(ownerId, balanceId, receipt.ResourceId, cancellationToken);
         return snapshot is null || current is null
             ? new InvestmentWriteResult(InvestmentWriteStatus.Missing)
-            : new InvestmentWriteResult(InvestmentWriteStatus.Created, snapshot with { Version = current.Version });
+            : new InvestmentWriteResult(InvestmentWriteStatus.Replayed, snapshot with { Version = current.Version });
     }
 
     private async Task<GigWriteResult> ReplayGig(MutationReceipt receipt, string ownerId,
@@ -757,7 +784,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
             throw new InvalidOperationException("The stored investment is invalid.");
         return new Investment(doc.Id, doc.BalanceId, doc.InvestmentType, state, doc.PrincipalCents / 100m,
             doc.FundedOn, doc.ClosedOn, doc.ClosingValueCents.HasValue ? doc.ClosingValueCents.Value / 100m : null,
-            doc.Terms, version);
+            doc.Terms, version, doc.Origin, doc.RecordedAt);
     }
 
     private static Gig ToGig(GigDocument doc, string? version)
