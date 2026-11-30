@@ -1,6 +1,8 @@
 # Investment creation and growth experience
 
-Proposal; partially implemented. Builds on the
+Proposal; partially implemented. Standalone historical investment creation is
+retired in favor of the planned historical gig-to-investment journey described
+in [progress](./progress.md). Builds on the
 [profile finance design](./profile-investments-and-gigs-design.md),
 [investment module](./investment-module-design.md), and
 [transition design](./balance-transitions-and-gig-payouts-design.md).
@@ -8,7 +10,7 @@ Proposal; partially implemented. Builds on the
 ## Goal and scope
 
 Give parents a simple, guided way to create and fund a fixed-rate investment
-or record an already-funded historical investment for a managed profile, then
+or record a historical gig-to-investment journey for a managed profile, then
 understand its current value and growth. The
 records are virtual practice money, not real financial products or transfers.
 Use plain language suitable for discussing with a high school student; the
@@ -31,20 +33,17 @@ out of scope.
 - **Choose and review:** A guided form asks for a positive USD amount, annual
   rate (0–100%, at most two decimal places), and simple interest or daily,
   monthly, quarterly or annual compounding. For a new investment, show available
-  cash and flag insufficient funds. To record an already-funded historical
-  investment, ask for its original principal and start date (no later than the
-  server's current date). Explain that growth uses that date and that cash will
-  not be deducted, now or retroactively. The review distinguishes the two paths
-  and shows the terms, date and cash effect before confirmation.
+  cash and flag insufficient funds. For a historical journey, collect the gig,
+  payout and investment details and their shared effective date. Review the
+  linked ledger effects and investment terms before confirmation.
 - **Confirm:** For a new investment, create it and then fund it from cash. These are
   **two separate server transactions**, not one atomic operation. Show progress
   and prevent duplicate submits. If creation succeeds but funding fails, show
   “Created, not funded” and offer a way to resume funding that same investment;
   never claim the cash moved. A successful funding shows the updated cash and
   active investment, with a link to its details.
-  For a historical investment, record an already-funded opening position with
-  its original principal and start date; no cash transition is made. Show the
-  recorded start date and that cash is unchanged after confirmation.
+  For a historical journey, record the past payout and full investment
+  together; the same-date cash movements net to zero.
 - **Understand growth:** For an active fixed-rate investment show original
   amount, current value, growth amount (`current value − original amount`),
   rate, compounding, start date and valuation date. Explain that growth is

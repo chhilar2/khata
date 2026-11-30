@@ -78,7 +78,7 @@ Resolve the balance from the profile, then use these owner-scoped routes:
 | `GET /api/balances/{balanceId}/cash` | Get the cash child resource. |
 | `GET /api/balances/{balanceId}/investments` | List investments. |
 | `POST /api/balances/{balanceId}/investments` | Create an unfunded investment. |
-| `POST /api/balances/{balanceId}/investments/historical` | Record an already-funded fixed-rate opening position without changing cash. |
+| `POST /api/balances/{balanceId}/investments/historical` | Retired for new writes; matching previously committed requests can replay. |
 | `GET /api/balances/{balanceId}/investments/{investmentId}` | Get an investment. |
 | `GET /api/balances/{balanceId}/gigs` | List gigs. |
 | `POST /api/balances/{balanceId}/gigs` | Create a gig. |

@@ -18,18 +18,22 @@ public sealed record Investment(
 
 public sealed record InvestmentPage(IReadOnlyList<Investment> Items, string? ContinuationToken);
 
-public enum InvestmentWriteStatus { Created, Replayed, Missing, Conflict, ValidationFailed, MarketLinkedUnavailable, ReceiptLimitReached }
+public enum InvestmentWriteStatus { Created, Replayed, Missing, Conflict, ValidationFailed, MarketLinkedUnavailable, ReceiptLimitReached, CreationDisabled }
 public sealed record InvestmentWriteResult(InvestmentWriteStatus Status, Investment? Investment = null);
 
 public sealed record Gig(
     string Id, string BalanceId, string Name, string? Description, DateOnly StartDate,
     decimal Payout, GigState State, decimal? CompletionAmount, DateTimeOffset? CompletedAt,
-    string Version);
+    string Version, DateOnly? CompletedOn = null);
 
 public sealed record GigPage(IReadOnlyList<Gig> Items, string? ContinuationToken);
 
 public enum GigWriteStatus { Created, Updated, Replayed, Missing, Conflict, ValidationFailed, ReceiptLimitReached }
 public sealed record GigWriteResult(GigWriteStatus Status, Gig? Gig = null);
+
+public sealed record HistoricalJourney(string Id, DateOnly EffectiveDate, Gig Gig, Investment Investment);
+public enum HistoricalJourneyWriteStatus { Created, Replayed, Missing, Conflict, ValidationFailed, InvalidHistory, LimitExceeded, ReceiptLimitReached }
+public sealed record HistoricalJourneyWriteResult(HistoricalJourneyWriteStatus Status, HistoricalJourney? Journey = null);
 
 public enum TransitionStatus { Updated, Replayed, Missing, Conflict, ValidationFailed,
     InsufficientFunds, LimitExceeded, ValueUnavailable, ReceiptLimitReached }
@@ -50,8 +54,11 @@ public interface IBalanceStore
     Task<Investment?> GetInvestmentAsync(string ownerId, string balanceId, string investmentId, CancellationToken cancellationToken);
     Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
         string type, string terms, string version, CancellationToken cancellationToken);
-    Task<InvestmentWriteResult> RecordHistoricalInvestmentAsync(string ownerId, string balanceId, Guid requestId,
+    Task<InvestmentWriteResult> ReplayHistoricalInvestmentAsync(string ownerId, string balanceId, Guid requestId,
         string terms, decimal principal, DateOnly startDate, string version, CancellationToken cancellationToken);
+    Task<HistoricalJourneyWriteResult> RecordHistoricalJourneyAsync(string ownerId, string balanceId, Guid requestId,
+        string name, string? description, DateOnly gigStartDate, DateOnly effectiveDate, decimal payout, string terms,
+        string version, CancellationToken cancellationToken);
     Task<GigPage?> ListGigsAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
     Task<Gig?> GetGigAsync(string ownerId, string balanceId, string gigId, CancellationToken cancellationToken);
     Task<GigWriteResult> CreateGigAsync(string ownerId, string balanceId, Guid requestId,

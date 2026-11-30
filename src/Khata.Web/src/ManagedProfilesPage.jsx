@@ -2,6 +2,113 @@ import React, { useEffect, useRef, useState } from 'react';
 
 const emptyFields = { displayName: '', dateOfBirth: '' };
 
+function BalanceCurrency({ profileId, session, busy, setBusy, onProfileMayHaveChanged }) {
+  const [balance, setBalance] = useState(null);
+  const [selection, setSelection] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [message, setMessage] = useState('');
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const inFlight = useRef(false);
+
+  async function loadBalance(signal) {
+    const response = await fetch(`/api/managed-profiles/${encodeURIComponent(profileId)}/balance`, { cache: 'no-store', signal });
+    if (response.status === 401) {
+      window.location.replace('/');
+      return;
+    }
+    if (!response.ok) throw new Error('Unable to load balance');
+    setBalance(await response.json());
+    setSelection('');
+    setReloadRequired(false);
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadBalance(controller.signal)
+      .catch(error => {
+        if (error.name !== 'AbortError') setMessage('Unable to load the balance currency.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [profileId]);
+
+  async function reloadBalance() {
+    setLoading(true);
+    setMessage('');
+    try {
+      await loadBalance();
+    } catch {
+      setMessage('Unable to load the balance currency.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function saveCurrency(event) {
+    event.preventDefault();
+    if (inFlight.current || selection !== 'USD') return;
+    inFlight.current = true;
+    setBusy(true);
+    setMessage('');
+    try {
+      const response = await fetch(`/api/balances/${encodeURIComponent(balance.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': session.csrfToken, 'If-Match': balance.version },
+        body: JSON.stringify({ currency: selection }),
+      });
+      if (response.status === 401) {
+        window.location.replace('/');
+      } else if (response.ok) {
+        setBalance(await response.json());
+        setMessage('Balance currency saved.');
+      } else {
+        setReloadRequired(true);
+        setMessage(response.status === 409
+          ? 'The balance changed. Reload the balance before trying again.'
+          : 'Unable to save the balance currency. Reload the balance and check your session and financial settings.');
+      }
+    } catch {
+      setReloadRequired(true);
+      setMessage('The currency update could not be confirmed. Reload the balance to check before trying again.');
+    } finally {
+      await onProfileMayHaveChanged();
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="profile-currency" aria-labelledby="balance-currency-title">
+      <h3 id="balance-currency-title">Balance currency</h3>
+      <p className="field-hint">This currency is for this profile's virtual balance and is separate from your account preference. Only USD is supported. Save it separately from profile details.</p>
+      {loading ? <p>Loading balance currency...</p> : !balance ? (
+        <button className="button button-outline" type="button" disabled={busy} onClick={reloadBalance}>Retry loading balance</button>
+      ) : balance.currency ? (
+        <p>Current balance currency: <strong>{balance.currency}</strong>. Currency changes are not currently supported.</p>
+      ) : !balance.financialWritesEnabled ? (
+        <p>Balance currency cannot be set while financial actions are unavailable.</p>
+      ) : (
+        <form onSubmit={saveCurrency}>
+          <div className="field">
+            <label htmlFor="balance-currency">Currency</label>
+            <select id="balance-currency" value={selection} disabled={busy || reloadRequired} onChange={event => setSelection(event.target.value)}>
+              <option value="">Select a currency</option>
+              <option value="USD">USD — US dollar</option>
+            </select>
+          </div>
+          <div className="actions">
+            <button className="button button-outline" type="submit" disabled={busy || reloadRequired || !selection}>{busy ? 'Saving...' : 'Save currency'}</button>
+            {reloadRequired && <button className="button button-outline" type="button" disabled={busy} onClick={reloadBalance}>Reload balance</button>}
+          </div>
+        </form>
+      )}
+      {message && <p className="notice" role="status">{message}</p>}
+    </section>
+  );
+}
+
 export default function ManagedProfilesPage({ session }) {
   const [profiles, setProfiles] = useState([]);
   const [continuation, setContinuation] = useState(null);
@@ -162,6 +269,29 @@ export default function ManagedProfilesPage({ session }) {
     }
   }
 
+  async function refreshProfileAfterCurrency() {
+    try {
+      const response = await fetch(`/api/managed-profiles/${encodeURIComponent(selected.id)}`, { cache: 'no-store' });
+      if (response.status === 401) {
+        window.location.replace('/');
+        return;
+      }
+      if (!response.ok) throw new Error('Unable to reload profile');
+      const latest = await response.json();
+      const { version: previousVersion, ...previousDetails } = selected;
+      const { version: latestVersion, ...latestDetails } = latest;
+      if (JSON.stringify(previousDetails) !== JSON.stringify(latestDetails)) {
+        setConflict(true);
+        setMessage('This profile changed elsewhere. Reload the latest version before saving; your unsaved changes will be lost.');
+      } else {
+        setSelected(latest);
+      }
+    } catch {
+      setConflict(true);
+      setMessage('Unable to refresh the profile after updating currency. Reload it before saving or deleting.');
+    }
+  }
+
   async function remove() {
     setBusy(true);
     setMessage('');
@@ -268,9 +398,14 @@ export default function ManagedProfilesPage({ session }) {
             <div className="actions profile-actions">
               <button className="button" type="submit" disabled={busy || conflict || selected?.deletionPending}>{busy ? 'Working...' : 'Save profile'}</button>
               <button className="button button-outline" type="button" disabled={busy} onClick={returnToList}>Back to profiles</button>
+              {mode === 'edit' && !selected.deletionPending && !busy && <a className="button button-outline" href={`/portal?view=profile&id=${encodeURIComponent(selected.id)}`}>View profile</a>}
               {conflict && <button className="button button-outline" type="button" disabled={busy} onClick={() => openProfile(selected.id)}>Reload latest profile</button>}
             </div>
           </form>
+          {mode === 'edit' && !selected.deletionPending && (
+            <BalanceCurrency key={selected.id} profileId={selected.id} session={session} busy={busy} setBusy={setBusy}
+              onProfileMayHaveChanged={refreshProfileAfterCurrency} />
+          )}
           {mode === 'edit' && (
             <div className="profile-delete">
               {selected.deletionPending ? (

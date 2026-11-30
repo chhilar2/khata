@@ -108,7 +108,7 @@ public class BalanceFunctionsTests
         var disabled = Create(enabled: false).Item1;
         Assert.Equal(HttpStatusCode.Forbidden, (await disabled.RecordHistoricalInvestment(
             ManagedProfileFunctionsTests.Request(body), BalanceId, default)).StatusCode);
-        store.Verify(s => s.RecordHistoricalInvestmentAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Guid>(),
+        store.Verify(s => s.ReplayHistoricalInvestmentAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Guid>(),
             It.IsAny<string>(), It.IsAny<decimal>(), It.IsAny<DateOnly>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -121,18 +121,32 @@ public class BalanceFunctionsTests
         var investment = new Investment("22222222222222222222222222222222", BalanceId, "fixed-rate", InvestmentState.Active,
             250m, new DateOnly(2025, 1, 1), null, null, terms, "\"investment\"", "historical",
             new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
-        store.Setup(s => s.RecordHistoricalInvestmentAsync("user-one", BalanceId, requestId, terms, 250m,
+        store.Setup(s => s.ReplayHistoricalInvestmentAsync("user-one", BalanceId, requestId, terms, 250m,
             new DateOnly(2025, 1, 1), "\"v1\"", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new InvestmentWriteResult(InvestmentWriteStatus.Created, investment));
+            .ReturnsAsync(new InvestmentWriteResult(InvestmentWriteStatus.Replayed, investment));
         var response = await functions.RecordHistoricalInvestment(ManagedProfileFunctionsTests.Request(
             """{"principal":"250.00","startDate":"2025-01-01","annualRatePercent":"4.00","compounding":"annually"}"""), BalanceId, default);
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         response.Body.Position = 0;
         using var json = await JsonDocument.ParseAsync(response.Body);
         Assert.Equal("historical", json.RootElement.GetProperty("origin").GetString());
         Assert.Equal("2025-01-01", json.RootElement.GetProperty("fundedOn").GetString());
         Assert.Equal("260.00", json.RootElement.GetProperty("currentValue").GetString());
         Assert.Equal("10.00", json.RootElement.GetProperty("growth").GetString());
+    }
+
+    [Fact]
+    public async Task HistoricalInvestmentRejectsNewStandaloneRequests()
+    {
+        var (functions, store) = Create(clock: new FixedTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+        store.Setup(s => s.ReplayHistoricalInvestmentAsync("user-one", BalanceId, It.IsAny<Guid>(), It.IsAny<string>(),
+                250m, new DateOnly(2025, 1, 1), "\"v1\"", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new InvestmentWriteResult(InvestmentWriteStatus.CreationDisabled));
+        var response = await functions.RecordHistoricalInvestment(ManagedProfileFunctionsTests.Request(
+            """{"principal":"250.00","startDate":"2025-01-01","annualRatePercent":"4.00","compounding":"annually"}"""), BalanceId, default);
+        Assert.Equal(HttpStatusCode.Gone, response.StatusCode);
+        store.Verify(s => s.ReplayHistoricalInvestmentAsync("user-one", BalanceId, It.IsAny<Guid>(), It.IsAny<string>(),
+            250m, new DateOnly(2025, 1, 1), "\"v1\"", It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]

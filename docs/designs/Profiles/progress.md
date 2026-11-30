@@ -34,10 +34,51 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
   paginated investment, gig and ledger reads, independent errors and retries,
   and a link to profile editing and deletion. Available individual investment
   values and growth are shown with their valuation dates; aggregate values
-  remain unavailable. A gated form can record already-funded historical
-  investments; the guided create-and-fund flow is not yet available.
+  remain unavailable. Standalone historical investment creation has been
+  retired; previously recorded investments remain visible. When a balance has
+  no currency, parents can set it to USD separately in profile editing;
+  investment views link there and explain the requirement. The guided
+  create-and-fund flow is not yet available.
 
 ## Remaining work
+
+### Historical gig-to-investment journey
+
+The selected direction is **Option B: guided historical journey**. A parent
+records a past gig, its past payout and a new investment funded with the
+entire payout on the **same effective date**. Reconstruct the cash ledger
+from those events rather than treating the investment as an already-funded
+opening position with no ledger. The parent can remove an incorrectly
+recorded journey as a whole; its events leave normal views and an audit trail
+remains. Standalone historical gig or investment entry, individual historical
+event deletion and linking an investment already recorded separately are out
+of scope. Previously saved standalone investments must not be silently changed
+or removed.
+
+- [ ] **Partially implemented:** A cash-history rule reconstructs balances
+  from zero by effective date, recording time, transaction ID and sequence,
+  grouping same-date journey events and rejecting negative or out-of-range
+  balances. The journey store validates legacy and dated entries against the
+  current cash projection. Paginated chronological reads and compatibility
+  with recorded-order snapshots remain unfinished.
+- [ ] **Partially implemented:** The reconstruction rule rejects negative
+  historical balances. Apply it to creation and deletion, and reconcile the
+  existing payout-reversal rule.
+- [ ] **Partially implemented:** The owner-scoped store creates the gig,
+  historical payout, investment, funding entry, journey and receipt in one
+  conditional batch, with matching retries and history validation. It is not
+  exposed by an API or UI; implement the gated endpoint, complete the recovery
+  flow and verify the batch against Cosmos before enabling it.
+- [ ] Provide deletion of an entire historical journey, removing its events
+  from normal views while retaining an audit trail. Keep cash and chronological
+  history consistent, and prevent deleted data from reappearing through retries.
+- [x] Retire standalone historical investment creation while allowing matching
+  previously committed requests to replay and preserving existing records.
+  Older API versions must be drained before this restriction is effective.
+- [ ] Build the guided review and deletion experiences, showing historical
+  dates, linked records, cash effects, errors and retry/recovery.
+- [ ] Verify owner isolation, legacy data, backdated events, negative-balance
+  checks, concurrent writes/deletes, idempotency and real Cosmos workflows.
 
 ### Investment creation and growth experience
 
@@ -52,14 +93,8 @@ These tasks are not complete and do not authorize enabling financial writes.
   Complete validation and integration of valuation responses.
 - [ ] Provide complete investment totals and net worth across all pages, or
   report them unavailable when any required value cannot be calculated.
-- [ ] **Partially implemented:** The gated historical-record API creates an
-  idempotent opening position with principal, start date, origin and recording
-  time without modifying cash or fabricating a transfer. The conditional batch
-  includes the profile deletion guard and a receipt. Verify against Cosmos,
-  including concurrent writes, deletion races and lifetime receipt handling.
-- [ ] **Partially implemented:** A gated historical-recording form includes
-  validation, review and same-request retry for unknown outcomes. Complete the
-  guided create-and-fund flow and verify accessibility and mobile layouts.
+- [ ] Complete the guided create-and-fund flow and verify accessibility and
+  mobile layouts. The previous standalone historical form has been removed.
 - [ ] Handle separate create/fund operations, unknown outcomes, safe retries,
   stale versions and recovery of the same unfunded investment.
 - [ ] **Partially implemented:** Show individual values, growth, valuation
@@ -92,11 +127,24 @@ These tasks are not complete and do not authorize enabling financial writes.
 
 ## Last verification
 
+- 42 focused financial persistence, API and balance-rule tests passed for the
+  journey store and existing financial behavior. The journey store is not
+  exposed to users and has not been verified against live Cosmos.
+- 11 targeted balance-rule tests passed, including chronological backfills,
+  grouped payout/funding, invalid events and negative or oversized balances.
+  The new reconstruction rule is not yet connected to storage.
+- 22 targeted API and store tests, the frontend build, and a mocked browser
+  check passed for retirement of standalone historical entry and preservation
+  of existing records. No live Cosmos verification was performed.
 - 104 unit tests passed; mocked browser checks cover historical recording,
   unchanged cash, retry after an unknown outcome and mobile validation
   (2026-11-29). Aggregate valuation and
   guided create-and-fund remain unimplemented; no live Cosmos verification for
   these changes.
+- Frontend build and mocked browser checks passed for profile currency setup,
+  investment navigation, disabled writes, stale versions, uncertain outcomes
+  and concurrent profile edits (2026-11-29). Currency setup has not been
+  verified against live Cosmos.
 - Frontend production build and mocked browser checks for available and
   unavailable values, older API responses, closed investments and mobile
   layout (2026-11-29).

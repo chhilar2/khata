@@ -293,7 +293,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             if (terms is null)
                 return await JsonResponse(request, HttpStatusCode.BadRequest,
                     new { error = "Investment details are invalid or unavailable." }, cancellationToken);
-            var result = await balances.RecordHistoricalInvestmentAsync(session.UserId, balanceId, requestId,
+            var result = await balances.ReplayHistoricalInvestmentAsync(session.UserId, balanceId, requestId,
                 terms, principal, startDate, version, cancellationToken);
             return await InvestmentResponse(request, balanceId, result, cancellationToken);
         }
@@ -318,6 +318,8 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             InvestmentWriteStatus.Missing => Response(request, HttpStatusCode.NotFound),
             InvestmentWriteStatus.Conflict => Response(request, HttpStatusCode.Conflict),
             InvestmentWriteStatus.ReceiptLimitReached => await JsonResponse(request, HttpStatusCode.Conflict, new { error = "The profile has reached its financial receipt limit." }, cancellationToken),
+            InvestmentWriteStatus.CreationDisabled => await JsonResponse(request, HttpStatusCode.Gone,
+                new { error = "Standalone historical investment recording is no longer available. If this request was submitted previously, check investments and retry the same request before creating another record." }, cancellationToken),
             InvestmentWriteStatus.ValidationFailed or InvestmentWriteStatus.MarketLinkedUnavailable =>
                 await JsonResponse(request, HttpStatusCode.BadRequest,
                     new { error = "Investment details are invalid or unavailable." }, cancellationToken),
@@ -578,7 +580,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         startDate = gig.StartDate.ToString("yyyy-MM-dd"), payout = Amount(gig.Payout),
         state = gig.State.ToString().ToLowerInvariant(),
         completionAmount = gig.CompletionAmount.HasValue ? Amount(gig.CompletionAmount.Value) : null,
-        completedAt = gig.CompletedAt, version = gig.Version
+        completedAt = gig.CompletedAt, completedOn = gig.CompletedOn?.ToString("yyyy-MM-dd"), version = gig.Version
     };
 
     private Task<UserSession?> Session(HttpRequestData request, CancellationToken cancellationToken) =>

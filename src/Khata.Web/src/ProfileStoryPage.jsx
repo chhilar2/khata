@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 
 async function getJson(url, signal) {
   const response = await fetch(url, { cache: 'no-store', signal });
@@ -120,123 +120,9 @@ function MoreButton({ page, name }) {
   );
 }
 
-function HistoricalInvestmentForm({ balance, session, onClose, onCompleted }) {
-  const [values, setValues] = useState({ principal: '', startDate: '', annualRatePercent: '', compounding: 'annually' });
-  const [stage, setStage] = useState('details');
-  const [message, setMessage] = useState('');
-  const [pending, setPending] = useState(null);
-  const inFlight = useRef(false);
-  const today = new Date().toISOString().slice(0, 10);
-
-  function update(event) {
-    setValues(current => ({ ...current, [event.target.name]: event.target.value }));
-  }
-
-  function review(event) {
-    event.preventDefault();
-    const principal = /^(\d+)(?:\.(\d{1,2}))?$/.exec(values.principal);
-    const rate = /^\d+(?:\.\d{1,2})?$/.test(values.annualRatePercent) && Number(values.annualRatePercent) <= 100;
-    if (!principal || !rate || !values.startDate || values.startDate > today) {
-      setMessage('Enter a positive original amount, a valid start date that is not in the future, and a rate from 0% to 100%. Use at most two decimal places.');
-      return;
-    }
-    const cents = BigInt(principal[1]) * 100n + BigInt((principal[2] ?? '').padEnd(2, '0'));
-    if (cents <= 0n || cents > 9007199254740991n) {
-      setMessage('Enter an original amount from $0.01 to $90,071,992,547,409.91.');
-      return;
-    }
-    setMessage('');
-    setStage('review');
-  }
-
-  async function submit(operation) {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setStage('submitting');
-    setMessage('');
-    try {
-      const response = await fetch(`/api/balances/${encodeURIComponent(balance.id)}/investments/historical`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': session.csrfToken,
-          'If-Match': operation.version, 'Idempotency-Key': operation.id },
-        body: operation.body,
-      });
-      if (response.status === 401) {
-        window.location.replace('/');
-        return;
-      }
-      if (response.ok) {
-        setPending(null);
-        setStage('success');
-      } else if (response.status === 409) {
-        setPending(null);
-        setMessage('The balance changed, the request conflicts, or the profile reached its receipt limit. Reload and check your investments before trying again.');
-        setStage('conflict');
-      } else if ([400, 403, 404].includes(response.status)) {
-        setPending(null);
-        setMessage(response.status === 403 ? 'Financial actions are not enabled or your session cannot authorize this request.'
-          : response.status === 404 ? 'This profile or balance is no longer available.'
-            : 'The investment could not be recorded. Check the details and try again.');
-        setStage('review');
-      } else {
-        setMessage('We could not confirm whether it was recorded. Retry this same request; do not create another investment.');
-        setStage('unknown');
-      }
-    } catch {
-      setMessage('We could not confirm whether it was recorded. Retry this same request; do not create another investment.');
-      setStage('unknown');
-    } finally {
-      inFlight.current = false;
-    }
-  }
-
-  function confirm() {
-    if (inFlight.current) return;
-    const operation = { id: crypto.randomUUID(), version: balance.version, body: JSON.stringify(values) };
-    setPending(operation);
-    submit(operation);
-  }
-
-  return (
-    <div className="story-record" aria-labelledby="historical-title">
-      <h3 id="historical-title">Record an existing investment</h3>
-      {stage === 'details' && (
-        <form onSubmit={review} noValidate>
-          <p className="story-small story-muted">Already funded? Record the original amount and terms. No virtual cash will be deducted now or in the past.</p>
-          <div className="story-record-fields">
-            <div className="field"><label htmlFor="historical-principal">Original amount (USD)</label><input id="historical-principal" name="principal" inputMode="decimal" maxLength="20" value={values.principal} onChange={update} /></div>
-            <div className="field"><label htmlFor="historical-date">Start date</label><input id="historical-date" name="startDate" type="date" max={today} value={values.startDate} onChange={update} /></div>
-            <div className="field"><label htmlFor="historical-rate">Annual rate (%)</label><input id="historical-rate" name="annualRatePercent" inputMode="decimal" maxLength="6" value={values.annualRatePercent} onChange={update} /></div>
-            <div className="field"><label htmlFor="historical-compounding">Interest calculation</label><select id="historical-compounding" name="compounding" value={values.compounding} onChange={update}>
-              <option value="annually">Annual compounding</option><option value="monthly">Monthly compounding</option><option value="quarterly">Quarterly compounding</option><option value="daily">Daily compounding</option><option value="simple">Simple interest</option>
-            </select></div>
-          </div>
-          <p className="story-small story-muted">Growth is calculated from the start date using the selected terms.</p>
-          {message && <p role="alert" className="notice">{message}</p>}
-          <div className="actions"><button className="button" type="submit">Review investment</button><button className="button button-outline" type="button" onClick={onClose}>Cancel</button></div>
-        </form>
-      )}
-      {stage === 'review' && (
-        <div>
-          <p className="story-small">Original amount: {values.principal} USD · Started {dateLabel(values.startDate)}</p>
-          <p className="story-small">Annual rate: {values.annualRatePercent}% · {label(values.compounding)}</p>
-          <p className="story-small"><strong>Cash effect: no change.</strong> This investment is already funded.</p>
-          {message && <p role="alert" className="notice">{message}</p>}
-          <div className="actions"><button className="button" type="button" onClick={confirm}>Record investment</button><button className="button button-outline" type="button" onClick={() => { setMessage(''); setStage('details'); }}>Edit details</button></div>
-        </div>
-      )}
-      {stage === 'submitting' && <p role="status">Recording your investment...</p>}
-      {stage === 'unknown' && <div><p role="alert" className="notice">{message}</p><p className="story-small">If you leave or reload, inspect your investments before creating another record.</p><button className="button" type="button" onClick={() => submit(pending)}>Retry same request</button></div>}
-      {stage === 'conflict' && <div><p role="alert" className="notice">{message}</p><button className="button button-outline" type="button" onClick={onCompleted}>Reload investments</button></div>}
-      {stage === 'success' && <div><p role="status">Investment recorded. No cash was deducted.</p><button className="button" type="button" onClick={onCompleted}>View investments</button></div>}
-    </div>
-  );
-}
-
-function Investments({ balance, currency, detailed, profileId, session, onCompleted }) {
+function Investments({ balance, currency, detailed, profileId }) {
   const balanceId = balance.id;
   const page = usePage(`/api/balances/${encodeURIComponent(balanceId)}/investments`);
-  const [recording, setRecording] = useState(false);
   return (
     <section className="story-panel" aria-labelledby="investments-title">
       <div className="story-panel-top"><span className="story-icon" aria-hidden="true">🌿</span>
@@ -274,10 +160,10 @@ function Investments({ balance, currency, detailed, profileId, session, onComple
         </li>;
       })}</ul>}
       <MoreButton page={page} name="investments" />
-      {balance.financialWritesEnabled && (recording
-        ? <HistoricalInvestmentForm balance={balance} session={session} onClose={() => setRecording(false)} onCompleted={onCompleted} />
-        : <div className="story-panel-link"><button className="button button-outline" type="button" disabled={currency !== 'USD'} onClick={() => setRecording(true)}>Record existing investment</button>
-          {currency !== 'USD' && <p className="story-small story-muted">Set the profile currency to USD before recording an investment.</p>}</div>)}
+      {currency !== 'USD' ? <div className="notice story-panel-link" role="alert">
+        Investments require a USD balance. {currency ? `This balance uses ${currency}.` : 'No balance currency is set.'}{' '}
+        <a href={`/portal?view=profiles&edit=${encodeURIComponent(profileId)}`}>Edit profile currency</a>.
+      </div> : balance.financialWritesEnabled && <p className="story-small story-muted">Recording a historical gig and investment journey is not available yet.</p>}
       {!detailed && <a className="story-link story-panel-link" href={`/portal?view=investments&id=${encodeURIComponent(profileId)}`}>Explore investments →</a>}
     </section>
   );
@@ -318,7 +204,7 @@ function Ledger({ balanceId, currency }) {
   );
 }
 
-export default function ProfileStoryPage({ profileId, investmentsPage, session }) {
+export default function ProfileStoryPage({ profileId, investmentsPage }) {
   const profile = useResource(profileId ? `/api/managed-profiles/${encodeURIComponent(profileId)}` : null);
   const balance = useResource(profile.status === 'ready' && !profile.data.deletionPending
     ? `/api/managed-profiles/${encodeURIComponent(profileId)}/balance` : null);
@@ -361,7 +247,7 @@ export default function ProfileStoryPage({ profileId, investmentsPage, session }
                         </div>
                         <p className="story-footnote">These are virtual records, not real accounts or money. {!balance.data.financialWritesEnabled && 'Financial actions are not available yet.'}</p>
                         <div className={investmentsPage ? 'story-stack' : 'story-grid'}>
-                          <Investments balance={balance.data} currency={currency} detailed={investmentsPage} profileId={profileId} session={session} onCompleted={balance.retry} />
+                          <Investments balance={balance.data} currency={currency} detailed={investmentsPage} profileId={profileId} />
                           {!investmentsPage && <Gigs balanceId={balance.data.id} currency={currency} />}
                         </div>
                         {!investmentsPage && <Ledger balanceId={balance.data.id} currency={currency} />}
