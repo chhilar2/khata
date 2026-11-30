@@ -17,7 +17,8 @@ Use plain language suitable for discussing with a high school student; the
 parent operates the portal.
 
 The selected visual direction is **Option A: Story garden** from the investment
-UX mocks.
+UX mocks. The historical journey form uses **Option B: one-page review** from
+the historical journey UI mocks.
 
 The first release covers fixed-rate investments only. Stock, ETF, Bond and CD
 remain a separate [proposal](./investment-types-design.md). Withdrawing,
@@ -69,22 +70,25 @@ all investments, not only the loaded page; expose unavailable rather than an
 incomplete total. No client-side financial calculations are authoritative.
 Aggregate net worth and the guided investment workflows remain unimplemented.
 
-Historical recording uses an owner-authorized, idempotent server operation
-(`POST /api/balances/{balanceId}/investments/historical`) that atomically creates
-an active opening position with principal, terms and
-start date, without mutating cash or creating a cash transfer. Persist its
-historical origin and recording time so it is distinguishable from funding
-performed in the app. Validate the date against the server calendar and use
-the start date as the valuation basis. Show the opening position in the
-investment's history; do not imply that a past cash movement was recorded.
-The investment record and its mutation receipt document the opening position;
-cash and its ledger remain unchanged. The profile deletion guard, balance
-version and receipt limit are checked in the same transaction.
+Historical recording uses the separately gated, owner-authorized and
+idempotent journey operation to atomically create the gig, payout, investment,
+funding entries and receipt. The entire payout is invested on the same
+effective date. A whole-journey undo removes those records from normal views
+and retains an audit snapshot. Standalone historical investment creation is
+retired; matching previously committed requests can still replay. See the
+[balance and gig design](./profile-investments-and-gigs-design.md) for routes
+and rollout constraints. The gated journey UI provides a one-page form, live
+preview, confirmation and whole-journey removal. Chronological ledger reads
+remain unfinished.
 
 Both writes use the existing owner/session, origin, CSRF, ETag and separate
 idempotency keys. Preserve each pending operation's key and exact request for
 safe same-tab retries, and clear it after resolution. On timeout, present an
 unknown outcome and retry that same operation rather than starting over.
+Journey recovery uses session storage scoped to the signed-in user and
+balance, and blocks new journey actions until resolved or explicitly cleared
+after inspection. Losing the tab's recovery state still requires manual
+reconciliation; it is not a cross-tab or server-side operation lookup.
 On stale versions, reload balance and investment, show what changed, and
 require renewed confirmation before using a new request. If recovery state is
 lost, do not automatically repeat a potentially completed operation; let the

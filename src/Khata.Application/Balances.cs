@@ -14,7 +14,7 @@ public sealed class InvalidBalanceContinuationException(Exception innerException
 public sealed record Investment(
     string Id, string BalanceId, string Type, InvestmentState State, decimal Principal,
     DateOnly? FundedOn, DateOnly? ClosedOn, decimal? ClosingValue, string Terms, string Version,
-    string? Origin = null, DateTimeOffset? RecordedAt = null);
+    string? Origin = null, DateTimeOffset? RecordedAt = null, string? JourneyId = null);
 
 public sealed record InvestmentPage(IReadOnlyList<Investment> Items, string? ContinuationToken);
 
@@ -24,7 +24,7 @@ public sealed record InvestmentWriteResult(InvestmentWriteStatus Status, Investm
 public sealed record Gig(
     string Id, string BalanceId, string Name, string? Description, DateOnly StartDate,
     decimal Payout, GigState State, decimal? CompletionAmount, DateTimeOffset? CompletedAt,
-    string Version, DateOnly? CompletedOn = null);
+    string Version, DateOnly? CompletedOn = null, string? JourneyId = null);
 
 public sealed record GigPage(IReadOnlyList<Gig> Items, string? ContinuationToken);
 
@@ -34,6 +34,9 @@ public sealed record GigWriteResult(GigWriteStatus Status, Gig? Gig = null);
 public sealed record HistoricalJourney(string Id, DateOnly EffectiveDate, Gig Gig, Investment Investment);
 public enum HistoricalJourneyWriteStatus { Created, Replayed, Missing, Conflict, ValidationFailed, InvalidHistory, LimitExceeded, ReceiptLimitReached }
 public sealed record HistoricalJourneyWriteResult(HistoricalJourneyWriteStatus Status, HistoricalJourney? Journey = null);
+public sealed record HistoricalJourneyUndo(string JourneyId, string AuditId, DateTimeOffset UndoneAt);
+public enum HistoricalJourneyUndoStatus { Undone, Replayed, Missing, Conflict, InvalidHistory, ReceiptLimitReached }
+public sealed record HistoricalJourneyUndoResult(HistoricalJourneyUndoStatus Status, HistoricalJourneyUndo? Undo = null);
 
 public enum TransitionStatus { Updated, Replayed, Missing, Conflict, ValidationFailed,
     InsufficientFunds, LimitExceeded, ValueUnavailable, ReceiptLimitReached }
@@ -59,6 +62,8 @@ public interface IBalanceStore
     Task<HistoricalJourneyWriteResult> RecordHistoricalJourneyAsync(string ownerId, string balanceId, Guid requestId,
         string name, string? description, DateOnly gigStartDate, DateOnly effectiveDate, decimal payout, string terms,
         string version, CancellationToken cancellationToken);
+    Task<HistoricalJourneyUndoResult> UndoHistoricalJourneyAsync(string ownerId, string balanceId, string journeyId,
+        Guid requestId, string balanceVersion, CancellationToken cancellationToken);
     Task<GigPage?> ListGigsAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
     Task<Gig?> GetGigAsync(string ownerId, string balanceId, string gigId, CancellationToken cancellationToken);
     Task<GigWriteResult> CreateGigAsync(string ownerId, string balanceId, Guid requestId,

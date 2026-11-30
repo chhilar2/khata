@@ -66,17 +66,23 @@ or removed.
   existing payout-reversal rule.
 - [ ] **Partially implemented:** The owner-scoped store creates the gig,
   historical payout, investment, funding entry, journey and receipt in one
-  conditional batch, with matching retries and history validation. It is not
-  exposed by an API or UI; implement the gated endpoint, complete the recovery
-  flow and verify the batch against Cosmos before enabling it.
-- [ ] Provide deletion of an entire historical journey, removing its events
-  from normal views while retaining an audit trail. Keep cash and chronological
-  history consistent, and prevent deleted data from reappearing through retries.
+  conditional batch, with matching retries and history validation. A gated API
+  and UI are present. `HistoricalJourney__Enabled` defaults to false independently
+  of `FinancialFeatures__Enabled`; keep it disabled until chronological reads,
+  live Cosmos verification and rollout checks are complete.
+- [ ] **Partially implemented:** The owner-scoped store conditionally removes
+  the linked journey, gig, investment and ledger entries in one batch, retaining
+  an audit snapshot and idempotency receipt. It validates dependencies and
+  reconstructs cash history before deletion. A gated undo API and confirmation
+  UI are present; live Cosmos verification remains outstanding.
 - [x] Retire standalone historical investment creation while allowing matching
   previously committed requests to replay and preserving existing records.
   Older API versions must be drained before this restriction is effective.
-- [ ] Build the guided review and deletion experiences, showing historical
-  dates, linked records, cash effects, errors and retry/recovery.
+- [ ] **Partially implemented:** Option B provides a one-page guided form,
+  live preview, review and whole-journey removal. Same-tab pending requests
+  retain their exact key and payload for retry; clearing recovery requires an
+  explicit warning and confirmation. Cross-tab or lost-session reconciliation
+  and live end-to-end verification remain outstanding.
 - [ ] Verify owner isolation, legacy data, backdated events, negative-balance
   checks, concurrent writes/deletes, idempotency and real Cosmos workflows.
 
@@ -127,12 +133,23 @@ These tasks are not complete and do not authorize enabling financial writes.
 
 ## Last verification
 
+- Frontend production build and mocked browser checks covered the gated form,
+  USD requirement, validation, exact save and undo retries after reload,
+  uncertain outcomes, stale-version reconfirmation, changed investment details,
+  keyboard focus and mobile layout. No live Cosmos workflow was tested.
+- 70 targeted API, journey-store, cash-history and balance-store tests and the
+  solution build passed. The journey API is behind an additional default-off
+  gate; live Cosmos verification is still outstanding.
+- 34 focused journey-store, cash-history and API tests passed, including atomic
+  undo, audit snapshots, matching and conflicting retries, owner isolation,
+  dependency checks, invalid history and conditional-write conflicts. The
+  solution build passed. These tests use mocked Cosmos responses; journey
+  creation and undo have not been verified against live Cosmos.
 - 42 focused financial persistence, API and balance-rule tests passed for the
-  journey store and existing financial behavior. The journey store is not
-  exposed to users and has not been verified against live Cosmos.
+  journey store and existing financial behavior.
 - 11 targeted balance-rule tests passed, including chronological backfills,
   grouped payout/funding, invalid events and negative or oversized balances.
-  The new reconstruction rule is not yet connected to storage.
+  The reconstruction rule is now used by the journey store.
 - 22 targeted API and store tests, the frontend build, and a mocked browser
   check passed for retirement of standalone historical entry and preservation
   of existing records. No live Cosmos verification was performed.

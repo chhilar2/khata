@@ -79,6 +79,8 @@ Resolve the balance from the profile, then use these owner-scoped routes:
 | `GET /api/balances/{balanceId}/investments` | List investments. |
 | `POST /api/balances/{balanceId}/investments` | Create an unfunded investment. |
 | `POST /api/balances/{balanceId}/investments/historical` | Retired for new writes; matching previously committed requests can replay. |
+| `POST /api/balances/{balanceId}/historical-journeys` | Record a complete historical gig, payout and fully funded investment. |
+| `DELETE /api/balances/{balanceId}/historical-journeys/{journeyId}` | Remove the complete journey while retaining an audit snapshot. |
 | `GET /api/balances/{balanceId}/investments/{investmentId}` | Get an investment. |
 | `GET /api/balances/{balanceId}/gigs` | List gigs. |
 | `POST /api/balances/{balanceId}/gigs` | Create a gig. |
@@ -88,6 +90,17 @@ Resolve the balance from the profile, then use these owner-scoped routes:
 | `GET /api/balances/{balanceId}/ledger/{entryId}` | Get a ledger entry. |
 | `POST /api/balances/{balanceId}/ledger` | Record a manual cash deposit or withdrawal. |
 | `POST /api/balances/{balanceId}/transition` | Move value between two eligible children of this balance. |
+
+Historical journey creation accepts `name`, optional `description`,
+`gigStartDate`, `effectiveDate`, `payout`, `annualRatePercent` and
+`compounding`. The effective date applies to both payout and full investment
+funding. Successful creation returns the journey ID and linked gig and
+investment; their list and detail responses also include `journeyId` so the
+journey can be removed later. Removal returns the journey ID, undo time and
+whether the request was replayed. Both operations require the balance's
+`If-Match` version and a GUID `Idempotency-Key`; retries use the same key and
+payload. A changed request or stale version conflicts, as do an invalid cash
+history or dependent entries.
 
 The transition request identifies source and destination as cash or an
 investment ID, plus an amount and relevant versions. Both must belong to the
@@ -131,6 +144,11 @@ While the financial feature is incomplete, financial writes are disabled
 unless `FinancialFeatures__Enabled` is explicitly set to `true`. Do not
 enable it or expose these actions in an environment until deletion guards,
 all financial operations, and rollout safety are verified.
+Historical journey writes additionally require `HistoricalJourney__Enabled`
+to be `true`; it defaults to false even when financial writes are enabled.
+The balance response's `historicalJourneyEnabled` reports both gates. Keep
+the journey gate disabled until chronological ledger reads, live Cosmos
+validation and rollout checks are complete.
 
 Create the balance atomically with each new profile. For existing profiles,
 initialize the missing balance idempotently; prompt for its currency before

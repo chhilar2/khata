@@ -303,6 +303,119 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         }
     }
 
+    [Function("RecordHistoricalJourney")]
+    public async Task<HttpResponseData> RecordHistoricalJourney(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "balances/{balanceId}/historical-journeys")] HttpRequestData request,
+        string balanceId, CancellationToken cancellationToken)
+    {
+        var session = await Session(request, cancellationToken);
+        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
+        if (!AuthorizedWrite(request)) return Response(request, HttpStatusCode.Forbidden);
+        if (!FinancialWritesEnabled() || !HistoricalJourneyEnabled())
+            return await JsonResponse(request, HttpStatusCode.ServiceUnavailable,
+                new { error = "Historical journey recording is not enabled." }, cancellationToken);
+        if (!IsId(balanceId)) return Response(request, HttpStatusCode.NotFound);
+        var version = Version(request);
+        if (version is null || !Guid.TryParseExact(AuthenticationFunctions.Header(request, "Idempotency-Key"), "D", out var requestId))
+            return Response(request, HttpStatusCode.BadRequest);
+
+        try
+        {
+            using var json = JsonDocument.Parse(await ReadJson(request, cancellationToken));
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return Response(request, HttpStatusCode.BadRequest);
+            var properties = root.EnumerateObject().ToArray();
+            string[] allowed = ["name", "description", "gigStartDate", "effectiveDate", "payout", "annualRatePercent", "compounding"];
+            if (properties.Length is < 6 or > 7 || properties.Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != properties.Length ||
+                properties.Any(p => !allowed.Contains(p.Name, StringComparer.Ordinal)) ||
+                !root.TryGetProperty("name", out var nameElement) || nameElement.ValueKind != JsonValueKind.String ||
+                !root.TryGetProperty("gigStartDate", out var startElement) || startElement.ValueKind != JsonValueKind.String ||
+                !root.TryGetProperty("effectiveDate", out var effectiveElement) || effectiveElement.ValueKind != JsonValueKind.String ||
+                !root.TryGetProperty("payout", out var payoutElement) ||
+                !root.TryGetProperty("annualRatePercent", out _) || !root.TryGetProperty("compounding", out _))
+                return Response(request, HttpStatusCode.BadRequest);
+            var name = nameElement.GetString()!;
+            string? description = null;
+            if (root.TryGetProperty("description", out var descriptionElement))
+            {
+                if (descriptionElement.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                    return Response(request, HttpStatusCode.BadRequest);
+                description = descriptionElement.GetString();
+            }
+            if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 100 || name.Any(char.IsControl) ||
+                description?.Length > 1000 || description?.Any(char.IsControl) == true ||
+                !DateOnly.TryParseExact(startElement.GetString(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var startDate) ||
+                !DateOnly.TryParseExact(effectiveElement.GetString(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var effectiveDate) ||
+                startDate > effectiveDate || effectiveDate > DateOnly.FromDateTime(timeProvider.GetUtcNow().UtcDateTime) ||
+                !TryAmount(payoutElement, out var payout) || !FinancialAmounts.TryCents(payout, out _))
+                return await JsonResponse(request, HttpStatusCode.BadRequest,
+                    new { error = "Enter a valid gig, payout and historical dates." }, cancellationToken);
+            var terms = investmentTypes.Find("fixed-rate")?.NormalizeRequest(root);
+            if (terms is null)
+                return await JsonResponse(request, HttpStatusCode.BadRequest,
+                    new { error = "Investment terms are invalid." }, cancellationToken);
+            var result = await balances.RecordHistoricalJourneyAsync(session.UserId, balanceId, requestId, name,
+                description, startDate, effectiveDate, payout, terms, version, cancellationToken);
+            if (result.Status is HistoricalJourneyWriteStatus.Created or HistoricalJourneyWriteStatus.Replayed && result.Journey is not null)
+                return await JsonResponse(request, result.Status == HistoricalJourneyWriteStatus.Created ? HttpStatusCode.Created : HttpStatusCode.OK,
+                    new { id = result.Journey.Id, effectiveDate = result.Journey.EffectiveDate.ToString("yyyy-MM-dd"),
+                        replayed = result.Status == HistoricalJourneyWriteStatus.Replayed, gig = FormatGig(result.Journey.Gig),
+                        investment = FormatInvestment(result.Journey.Investment) }, cancellationToken);
+            return result.Status switch
+            {
+                HistoricalJourneyWriteStatus.Missing => Response(request, HttpStatusCode.NotFound),
+                HistoricalJourneyWriteStatus.Conflict => await JsonResponse(request, HttpStatusCode.Conflict,
+                    new { error = "The balance changed or this request conflicts with an earlier request." }, cancellationToken),
+                HistoricalJourneyWriteStatus.InvalidHistory => await JsonResponse(request, HttpStatusCode.Conflict,
+                    new { error = "Cash history is inconsistent or would become negative." }, cancellationToken),
+                HistoricalJourneyWriteStatus.ReceiptLimitReached => await JsonResponse(request, HttpStatusCode.Conflict,
+                    new { error = "The profile has reached its financial receipt limit." }, cancellationToken),
+                HistoricalJourneyWriteStatus.ValidationFailed or HistoricalJourneyWriteStatus.LimitExceeded =>
+                    await JsonResponse(request, HttpStatusCode.BadRequest,
+                        new { error = "The journey details or resulting cash history are invalid." }, cancellationToken),
+                _ => throw new InvalidOperationException("The historical journey result is invalid.")
+            };
+        }
+        catch (JsonException)
+        {
+            return Response(request, HttpStatusCode.BadRequest);
+        }
+    }
+
+    [Function("UndoHistoricalJourney")]
+    public async Task<HttpResponseData> UndoHistoricalJourney(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "delete", Route = "balances/{balanceId}/historical-journeys/{journeyId}")] HttpRequestData request,
+        string balanceId, string journeyId, CancellationToken cancellationToken)
+    {
+        var session = await Session(request, cancellationToken);
+        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
+        if (!AuthorizedWrite(request)) return Response(request, HttpStatusCode.Forbidden);
+        if (!FinancialWritesEnabled() || !HistoricalJourneyEnabled())
+            return await JsonResponse(request, HttpStatusCode.ServiceUnavailable,
+                new { error = "Historical journey removal is not enabled." }, cancellationToken);
+        if (!IsId(balanceId) || !IsId(journeyId)) return Response(request, HttpStatusCode.NotFound);
+        var version = Version(request);
+        if (version is null || !Guid.TryParseExact(AuthenticationFunctions.Header(request, "Idempotency-Key"), "D", out var requestId))
+            return Response(request, HttpStatusCode.BadRequest);
+        var result = await balances.UndoHistoricalJourneyAsync(session.UserId, balanceId, journeyId, requestId, version, cancellationToken);
+        if (result.Status is HistoricalJourneyUndoStatus.Undone or HistoricalJourneyUndoStatus.Replayed && result.Undo is not null)
+            return await JsonResponse(request, HttpStatusCode.OK,
+                new { journeyId = result.Undo.JourneyId, undoneAt = result.Undo.UndoneAt,
+                    replayed = result.Status == HistoricalJourneyUndoStatus.Replayed }, cancellationToken);
+        return result.Status switch
+        {
+            HistoricalJourneyUndoStatus.Missing => Response(request, HttpStatusCode.NotFound),
+            HistoricalJourneyUndoStatus.Conflict => await JsonResponse(request, HttpStatusCode.Conflict,
+                new { error = "The journey or balance changed, or this request conflicts with an earlier request." }, cancellationToken),
+            HistoricalJourneyUndoStatus.InvalidHistory => await JsonResponse(request, HttpStatusCode.Conflict,
+                new { error = "Cash history is inconsistent or would become negative." }, cancellationToken),
+            HistoricalJourneyUndoStatus.ReceiptLimitReached => await JsonResponse(request, HttpStatusCode.Conflict,
+                new { error = "The profile has reached its financial receipt limit." }, cancellationToken),
+            _ => throw new InvalidOperationException("The historical journey undo result is invalid.")
+        };
+    }
+
     private async Task<HttpResponseData> InvestmentResponse(HttpRequestData request, string balanceId,
         InvestmentWriteResult result, CancellationToken cancellationToken)
     {
@@ -531,7 +644,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             ["state"] = investment.State.ToString().ToLowerInvariant(),
             ["principal"] = Amount(investment.Principal),
             ["fundedOn"] = investment.FundedOn?.ToString("yyyy-MM-dd"),
-            ["origin"] = investment.Origin, ["recordedAt"] = investment.RecordedAt,
+            ["origin"] = investment.Origin, ["recordedAt"] = investment.RecordedAt, ["journeyId"] = investment.JourneyId,
             ["closedOn"] = investment.ClosedOn?.ToString("yyyy-MM-dd"),
             ["closingValue"] = investment.ClosingValue.HasValue ? Amount(investment.ClosingValue.Value) : null,
             ["version"] = investment.Version
@@ -580,7 +693,8 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         startDate = gig.StartDate.ToString("yyyy-MM-dd"), payout = Amount(gig.Payout),
         state = gig.State.ToString().ToLowerInvariant(),
         completionAmount = gig.CompletionAmount.HasValue ? Amount(gig.CompletionAmount.Value) : null,
-        completedAt = gig.CompletedAt, completedOn = gig.CompletedOn?.ToString("yyyy-MM-dd"), version = gig.Version
+        completedAt = gig.CompletedAt, completedOn = gig.CompletedOn?.ToString("yyyy-MM-dd"),
+        journeyId = gig.JourneyId, version = gig.Version
     };
 
     private Task<UserSession?> Session(HttpRequestData request, CancellationToken cancellationToken) =>
@@ -591,6 +705,13 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         var value = configuration["FinancialFeatures:Enabled"];
         return value is null ? false : bool.TryParse(value, out var enabled)
             ? enabled : throw new InvalidOperationException("FinancialFeatures:Enabled must be true or false.");
+    }
+
+    private bool HistoricalJourneyEnabled()
+    {
+        var value = configuration["HistoricalJourney:Enabled"];
+        return value is null ? false : bool.TryParse(value, out var enabled)
+            ? enabled : throw new InvalidOperationException("HistoricalJourney:Enabled must be true or false.");
     }
 
     private bool AuthorizedWrite(HttpRequestData request)
@@ -617,6 +738,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         cash = Amount(balance.Cash), netWorth = (string?)null,
         netWorthAvailable = false, valuationUnavailableReason = "Investment valuation is not available yet.",
         financialWritesEnabled = FinancialWritesEnabled(),
+        historicalJourneyEnabled = FinancialWritesEnabled() && HistoricalJourneyEnabled(),
         version = balance.Version
     };
 

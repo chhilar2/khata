@@ -299,7 +299,7 @@ function App() {
       <main>
         {error && <p className="notice wrap" role="alert">{error}</p>}
         {(isProfile || isInvestments) && session ? (
-          <ProfileStoryPage profileId={profileId} investmentsPage={isInvestments} />
+          <ProfileStoryPage profileId={profileId} investmentsPage={isInvestments} session={session} />
         ) : isProfiles && session ? (
           <ManagedProfilesPage session={session} />
         ) : isAccount && session ? (

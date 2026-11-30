@@ -104,6 +104,21 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         public DateTimeOffset RecordedAt { get; set; }
     }
 
+    internal sealed class HistoricalJourneyAudit
+    {
+        public required string Id { get; set; }
+        public required string OwnerId { get; set; }
+        public required string ProfileId { get; set; }
+        public required string BalanceId { get; set; }
+        public string Kind { get; set; } = "historical-journey-audit";
+        public required HistoricalJourneyDocument Journey { get; set; }
+        public required GigDocument Gig { get; set; }
+        public required InvestmentDocument Investment { get; set; }
+        public required LedgerDocument Payout { get; set; }
+        public required LedgerDocument Funding { get; set; }
+        public DateTimeOffset UndoneAt { get; set; }
+    }
+
     internal sealed class MutationReceipt
     {
         public required string Id { get; set; }
@@ -457,7 +472,8 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         var investmentId = Guid.NewGuid().ToString("N");
         var payoutId = Guid.NewGuid().ToString("N");
         var fundingId = Guid.NewGuid().ToString("N");
-        var history = await ReadCashHistory(ownerId, profile.Resource.Id, balanceId, cancellationToken);
+        var documents = await ReadCashHistory(ownerId, profile.Resource.Id, balanceId, cancellationToken);
+        var history = documents.Select(ToCashHistoryEvent).ToList();
         history.Add(new CashHistoryEvent(payoutId, effectiveDate, now, journeyId, 0, payoutCents));
         history.Add(new CashHistoryEvent(fundingId, effectiveDate, now, journeyId, 1, -payoutCents));
         IReadOnlyList<CashHistoryPoint> reconstructed;
@@ -466,6 +482,10 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
             reconstructed = CashHistory.Reconstruct(history);
         }
         catch (InvalidOperationException)
+        {
+            return await HistoricalJourneyReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyWriteStatus.InvalidHistory, cancellationToken);
+        }
+        catch (ArgumentException)
         {
             return await HistoricalJourneyReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyWriteStatus.InvalidHistory, cancellationToken);
         }
@@ -527,13 +547,13 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         throw new InvalidOperationException($"Historical journey creation failed with Cosmos status {(int)batch.StatusCode}.");
     }
 
-    private async Task<List<CashHistoryEvent>> ReadCashHistory(string ownerId, string profileId, string balanceId, CancellationToken cancellationToken)
+    private async Task<List<LedgerDocument>> ReadCashHistory(string ownerId, string profileId, string balanceId, CancellationToken cancellationToken)
     {
         var query = new QueryDefinition("SELECT * FROM c WHERE c.kind = @kind AND c.balanceId = @balanceId")
             .WithParameter("@kind", "balance-ledger").WithParameter("@balanceId", balanceId);
         using var iterator = container.GetItemQueryIterator<LedgerDocument>(query, requestOptions:
             new QueryRequestOptions { PartitionKey = new PartitionKey(ownerId) });
-        var history = new List<CashHistoryEvent>();
+        var history = new List<LedgerDocument>();
         while (iterator.HasMoreResults)
         {
             var page = await iterator.ReadNextAsync(cancellationToken);
@@ -544,11 +564,178 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
                     (entry.EffectiveOn.HasValue != (entry.TransactionId is not null)) ||
                     (entry.EffectiveOn.HasValue != entry.Sequence.HasValue))
                     throw new InvalidOperationException("The stored cash history is invalid.");
-                history.Add(new CashHistoryEvent(entry.Id, entry.EffectiveOn ?? DateOnly.FromDateTime(entry.CreatedAt.UtcDateTime),
-                    entry.CreatedAt, entry.TransactionId ?? entry.Id, entry.Sequence ?? 0, entry.AmountCents));
+                history.Add(entry);
             }
         }
         return history;
+    }
+
+    private static CashHistoryEvent ToCashHistoryEvent(LedgerDocument entry) =>
+        new(entry.Id, entry.EffectiveOn ?? DateOnly.FromDateTime(entry.CreatedAt.UtcDateTime),
+            entry.CreatedAt, entry.TransactionId ?? entry.Id, entry.Sequence ?? 0, entry.AmountCents);
+
+    public async Task<HistoricalJourneyUndoResult> UndoHistoricalJourneyAsync(string ownerId, string balanceId, string journeyId,
+        Guid requestId, string balanceVersion, CancellationToken cancellationToken)
+    {
+        var receiptId = "historical-journey-undo-" + requestId.ToString("N");
+        var fingerprint = AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new { balanceId, journeyId }));
+        var prior = await ReadMutationReceipt(ownerId, receiptId, fingerprint, "historical-journey-undo", cancellationToken);
+        if (prior is not null)
+            return prior.Matches ? await ReplayHistoricalJourneyUndo(prior.Receipt, ownerId, balanceId, cancellationToken)
+                : new(HistoricalJourneyUndoStatus.Conflict);
+
+        var balance = await ReadBalance(ownerId, balanceId, cancellationToken);
+        var profile = balance is null ? null : await ReadProfile(ownerId, balance.Resource.ProfileId, cancellationToken);
+        if (balance is null || profile is null || profile.Resource.Deleting || profile.Resource.BalanceId != balanceId)
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Missing, cancellationToken);
+        if (balance.ETag != balanceVersion || balance.Resource.Currency != "USD")
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
+        if (balance.Resource.ReceiptCount >= ReceiptLimit)
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.ReceiptLimitReached, cancellationToken);
+        if (string.IsNullOrEmpty(profile.ETag))
+            throw new InvalidOperationException("The stored managed profile has no version.");
+
+        var partition = new PartitionKey(ownerId);
+        ItemResponse<HistoricalJourneyDocument> journeyResponse;
+        ItemResponse<GigDocument> gigResponse;
+        ItemResponse<InvestmentDocument> investmentResponse;
+        ItemResponse<LedgerDocument> payoutResponse;
+        ItemResponse<LedgerDocument> fundingResponse;
+        try
+        {
+            journeyResponse = await container.ReadItemAsync<HistoricalJourneyDocument>(journeyId, partition, cancellationToken: cancellationToken);
+            var stored = journeyResponse.Resource;
+            if (stored.Kind != "historical-journey" || stored.Id != journeyId || stored.OwnerId != ownerId ||
+                stored.ProfileId != profile.Resource.Id || stored.BalanceId != balanceId)
+                return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Missing, cancellationToken);
+            gigResponse = await container.ReadItemAsync<GigDocument>(stored.GigId, partition, cancellationToken: cancellationToken);
+            investmentResponse = await container.ReadItemAsync<InvestmentDocument>(stored.InvestmentId, partition, cancellationToken: cancellationToken);
+            payoutResponse = await container.ReadItemAsync<LedgerDocument>(stored.PayoutEntryId, partition, cancellationToken: cancellationToken);
+            fundingResponse = await container.ReadItemAsync<LedgerDocument>(stored.FundingEntryId, partition, cancellationToken: cancellationToken);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Missing, cancellationToken);
+        }
+
+        var journey = journeyResponse.Resource;
+        var gig = gigResponse.Resource;
+        var investment = investmentResponse.Resource;
+        var payout = payoutResponse.Resource;
+        var funding = fundingResponse.Resource;
+        if (gig.Kind != "gig" || gig.OwnerId != ownerId || gig.ProfileId != profile.Resource.Id || gig.BalanceId != balanceId ||
+            gig.Id != journey.GigId || gig.JourneyId != journeyId || gig.State != "completed" ||
+            gig.PayoutCents <= 0 || gig.CompletionAmountCents != gig.PayoutCents || gig.CompletedOn != journey.EffectiveDate ||
+            investment.Kind != "investment" || investment.OwnerId != ownerId || investment.ProfileId != profile.Resource.Id ||
+            investment.BalanceId != balanceId || investment.Id != journey.InvestmentId || investment.JourneyId != journeyId ||
+            investment.State != "active" || investment.PrincipalCents != gig.PayoutCents || investment.FundedOn != journey.EffectiveDate ||
+            investment.ClosedOn is not null || investment.ClosingValueCents is not null)
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
+
+        bool IsJourneyEntry(LedgerDocument entry, string id, string operation, string source, long amount, int sequence) =>
+            entry.Id == id && entry.Kind == "balance-ledger" && entry.OwnerId == ownerId &&
+            entry.ProfileId == profile.Resource.Id && entry.BalanceId == balanceId && entry.Operation == operation &&
+            entry.SourceId == source && entry.AmountCents == amount && entry.EffectiveOn == journey.EffectiveDate &&
+            entry.CreatedAt == journey.RecordedAt && entry.TransactionId == journeyId && entry.Sequence == sequence;
+        if (!IsJourneyEntry(payout, journey.PayoutEntryId, "gig-payout", gig.Id, gig.PayoutCents, 0) ||
+            !IsJourneyEntry(funding, journey.FundingEntryId, "investment-funding", investment.Id, -gig.PayoutCents, 1))
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
+        if (string.IsNullOrEmpty(journeyResponse.ETag) || string.IsNullOrEmpty(gigResponse.ETag) ||
+            string.IsNullOrEmpty(investmentResponse.ETag) || string.IsNullOrEmpty(payoutResponse.ETag) ||
+            string.IsNullOrEmpty(fundingResponse.ETag))
+            throw new InvalidOperationException("The stored historical journey has no version.");
+
+        var documents = await ReadCashHistory(ownerId, profile.Resource.Id, balanceId, cancellationToken);
+        if (documents.Count(entry => IsJourneyEntry(entry, payout.Id, "gig-payout", gig.Id, gig.PayoutCents, 0)) != 1 ||
+            documents.Count(entry => IsJourneyEntry(entry, funding.Id, "investment-funding", investment.Id, -gig.PayoutCents, 1)) != 1 ||
+            documents.Any(entry => entry.Id != payout.Id && entry.Id != funding.Id &&
+                (entry.SourceId == gig.Id || entry.SourceId == investment.Id || entry.TransactionId == journeyId)))
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
+        try
+        {
+            var original = CashHistory.Reconstruct(documents.Select(ToCashHistoryEvent));
+            var remaining = CashHistory.Reconstruct(documents.Where(entry => entry.Id != payout.Id && entry.Id != funding.Id)
+                .Select(ToCashHistoryEvent));
+            if ((original.Count == 0 ? 0 : original[^1].CashAfterCents) != balance.Resource.CashCents ||
+                (remaining.Count == 0 ? 0 : remaining[^1].CashAfterCents) != balance.Resource.CashCents)
+                return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.InvalidHistory, cancellationToken);
+        }
+        catch (InvalidOperationException)
+        {
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.InvalidHistory, cancellationToken);
+        }
+        catch (ArgumentException)
+        {
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.InvalidHistory, cancellationToken);
+        }
+        catch (OverflowException)
+        {
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.InvalidHistory, cancellationToken);
+        }
+
+        var undoneAt = clock.GetUtcNow();
+        var auditId = Guid.NewGuid().ToString("N");
+        var audit = new HistoricalJourneyAudit
+        {
+            Id = auditId, OwnerId = ownerId, ProfileId = profile.Resource.Id, BalanceId = balanceId,
+            Journey = journey, Gig = gig, Investment = investment,
+            Payout = payout, Funding = funding, UndoneAt = undoneAt
+        };
+        var outcome = new HistoricalJourneyUndo(journeyId, auditId, undoneAt);
+        var receipt = new MutationReceipt
+        {
+            Id = receiptId, OwnerId = ownerId, ProfileId = profile.Resource.Id, BalanceId = balanceId,
+            Fingerprint = fingerprint, ResourceType = "historical-journey-undo", ResourceId = auditId,
+            Outcome = Snapshot(outcome)
+        };
+        profile.Resource.ETag = null;
+        balance.Resource.ETag = null;
+        balance.Resource.ReceiptCount++;
+        using var batch = await container.CreateTransactionalBatch(partition)
+            .ReplaceItem(profile.Resource.Id, profile.Resource, new TransactionalBatchItemRequestOptions { IfMatchEtag = profile.ETag })
+            .ReplaceItem(balanceId, balance.Resource, new TransactionalBatchItemRequestOptions { IfMatchEtag = balanceVersion })
+            .DeleteItem(journey.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = journeyResponse.ETag })
+            .DeleteItem(gig.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = gigResponse.ETag })
+            .DeleteItem(investment.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = investmentResponse.ETag })
+            .DeleteItem(payout.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = payoutResponse.ETag })
+            .DeleteItem(funding.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = fundingResponse.ETag })
+            .CreateItem(audit).CreateItem(receipt).ExecuteAsync(cancellationToken);
+        if (batch.IsSuccessStatusCode)
+            return new(HistoricalJourneyUndoStatus.Undone, outcome);
+        if (batch.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict or HttpStatusCode.NotFound)
+            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
+        throw new InvalidOperationException($"Historical journey undo failed with Cosmos status {(int)batch.StatusCode}.");
+    }
+
+    private async Task<HistoricalJourneyUndoResult> HistoricalJourneyUndoReceiptOr(string ownerId, string balanceId,
+        string receiptId, string fingerprint, HistoricalJourneyUndoStatus otherwise, CancellationToken cancellationToken)
+    {
+        var receipt = await ReadMutationReceipt(ownerId, receiptId, fingerprint, "historical-journey-undo", cancellationToken);
+        return receipt is null ? new(otherwise)
+            : receipt.Matches ? await ReplayHistoricalJourneyUndo(receipt.Receipt, ownerId, balanceId, cancellationToken)
+            : new(HistoricalJourneyUndoStatus.Conflict);
+    }
+
+    private async Task<HistoricalJourneyUndoResult> ReplayHistoricalJourneyUndo(MutationReceipt receipt, string ownerId,
+        string balanceId, CancellationToken cancellationToken)
+    {
+        var snapshot = Restore<HistoricalJourneyUndo>(receipt);
+        if (snapshot is null || receipt.BalanceId != balanceId || receipt.ResourceId != snapshot.AuditId ||
+            await GetAsync(ownerId, balanceId, cancellationToken) is null)
+            return new(HistoricalJourneyUndoStatus.Missing);
+        try
+        {
+            var audit = (await container.ReadItemAsync<HistoricalJourneyAudit>(snapshot.AuditId, new PartitionKey(ownerId),
+                cancellationToken: cancellationToken)).Resource;
+            return audit.Kind == "historical-journey-audit" && audit.Id == snapshot.AuditId && audit.OwnerId == ownerId &&
+                audit.ProfileId == receipt.ProfileId && audit.BalanceId == balanceId && audit.Journey.Id == snapshot.JourneyId
+                ? new(HistoricalJourneyUndoStatus.Replayed, snapshot)
+                : new(HistoricalJourneyUndoStatus.Missing);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return new(HistoricalJourneyUndoStatus.Missing);
+        }
     }
 
     private async Task<HistoricalJourneyWriteResult> HistoricalJourneyReceiptOr(string ownerId, string balanceId,
@@ -579,7 +766,8 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
             var investment = await GetInvestmentAsync(ownerId, balanceId, journey.InvestmentId, cancellationToken);
             return gig is null || investment is null ? new(HistoricalJourneyWriteStatus.Missing)
                 : new(HistoricalJourneyWriteStatus.Replayed, snapshot with
-                    { Gig = snapshot.Gig with { Version = gig.Version }, Investment = snapshot.Investment with { Version = investment.Version } });
+                    { Gig = snapshot.Gig with { Version = gig.Version, JourneyId = gig.JourneyId },
+                        Investment = snapshot.Investment with { Version = investment.Version, JourneyId = investment.JourneyId } });
         }
         catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
@@ -976,7 +1164,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
             throw new InvalidOperationException("The stored investment is invalid.");
         return new Investment(doc.Id, doc.BalanceId, doc.InvestmentType, state, doc.PrincipalCents / 100m,
             doc.FundedOn, doc.ClosedOn, doc.ClosingValueCents.HasValue ? doc.ClosingValueCents.Value / 100m : null,
-            doc.Terms, version, doc.Origin, doc.RecordedAt);
+            doc.Terms, version, doc.Origin, doc.RecordedAt, doc.JourneyId);
     }
 
     private static Gig ToGig(GigDocument doc, string? version)
@@ -986,7 +1174,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         return new Gig(doc.Id, doc.BalanceId, doc.Name, doc.Description, doc.StartDate,
             doc.PayoutCents / 100m, state,
             doc.CompletionAmountCents.HasValue ? doc.CompletionAmountCents.Value / 100m : null,
-            doc.CompletedAt, version, doc.CompletedOn);
+            doc.CompletedAt, version, doc.CompletedOn, doc.JourneyId);
     }
 
     private async Task<LedgerWriteResult> ReceiptOr(string ownerId, string receiptId, string fingerprint,
