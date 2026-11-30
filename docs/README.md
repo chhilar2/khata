@@ -252,8 +252,9 @@ Existing data, accounts, sessions and pending retries are not migrated.
 Incremental deployment does not delete the old containers or their role
 assignments; inspect and remove them separately only when it is safe to do so.
 Selected store workflows have passed against the new development container
-using a developer identity; runtime role assignments and deployed workflows
-have not yet been verified. See [live Cosmos store checks](./end-to-end-tests.md#live-cosmos-store-checks).
+using a developer identity. The runtime can access it and Google sign-in has
+been verified, but deployed financial workflows remain unverified. See
+[live Cosmos store checks](./end-to-end-tests.md#live-cosmos-store-checks).
 
 Replace the quoted placeholders with your values.
 Obtain the user object ID with `az ad signed-in-user show --query id -o tsv`.
@@ -279,6 +280,21 @@ the workflow does not test live sign-in. Release artifacts are retained for
 30 days; rollback requires redeploying a compatible prior API and frontend.
 The workflow retains old hashed assets but does not deploy arbitrary Vite
 `public/` files; add handling if the frontend gains any.
+
+Development feature settings are checked in at
+[`infra/development.settings.json`](../infra/development.settings.json).
+Both `financialFeaturesEnabled` and `historicalJourneyEnabled` default to
+`false`; historical journeys require both to be `true`. Edit the booleans,
+merge to `main` and run **Deploy development** to apply them after the API and
+frontend deploy and the initial checks pass. The workflow validates the
+settings, verifies the applied values and checks health after the app restarts.
+The infrastructure template also reads this file, so an infrastructure
+deployment applies the same settings. A failed deployment can leave the API
+or frontend updated without applying the new flag values; inspect and resolve
+the failure before retrying. Avoid enabling either flag until the
+remaining implementation, verification and rollout precautions in
+[profile progress](./designs/Profiles/progress.md) are complete. Deployment
+does not itself drain older API versions or verify financial workflows.
 
 The static website is public. Do not put user data, tokens, local settings or
 keys in frontend assets. Configure proxy and telemetry logging to omit

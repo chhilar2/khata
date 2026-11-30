@@ -12,6 +12,7 @@ using LedgerDocument = Khata.Infrastructure.CosmosBalanceStore.LedgerDocument;
 using JourneyDocument = Khata.Infrastructure.CosmosBalanceStore.HistoricalJourneyDocument;
 using JourneyAudit = Khata.Infrastructure.CosmosBalanceStore.HistoricalJourneyAudit;
 using Receipt = Khata.Infrastructure.CosmosBalanceStore.MutationReceipt;
+using RecoveryRequest = Khata.Infrastructure.CosmosBalanceStore.JourneyRecoveryRequest;
 
 namespace Khata.UnitTests;
 
@@ -24,6 +25,22 @@ public class HistoricalJourneyStoreTests
     private static readonly DateOnly EffectiveDate = new(2024, 1, 1);
     private static readonly string Terms = FixedRateInvestmentType.Serialize(5m, CompoundingModel.Annually);
     private static readonly DateTimeOffset Now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    [Theory]
+    [InlineData("create", "*", "{}", null)]
+    [InlineData("create", "\"v1\"", null, null)]
+    [InlineData("undo", "\"v1\"", "{}", "22222222222222222222222222222222")]
+    [InlineData("undo", "\"v1\"", null, "invalid")]
+    [InlineData("other", "\"v1\"", null, null)]
+    public async Task RecoveryRejectsInvalidRequestsBeforeAccessingCosmos(string operation, string version, string? body, string? journeyId)
+    {
+        var container = new Mock<Container>(MockBehavior.Strict);
+        var store = new CosmosBalanceStore(container.Object, new FixedClock());
+        var request = new RecoveryRequest(RequestId, operation, version, body, journeyId);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.PrepareJourneyRecoveryAsync("owner", BalanceId, request, default));
+        container.VerifyNoOtherCalls();
+    }
 
     [Fact]
     public async Task RecordsLinkedJourneyAndDatedLedgerEntriesAtomicallyAndReplays()

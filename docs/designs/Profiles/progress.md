@@ -83,7 +83,14 @@ of scope. The new container starts empty; existing records are not migrated.
   unresolved request per profile, visible and resumable across devices; new
   journey actions wait until it is resolved or explicitly discarded. A request
   that never reaches the server cannot be recovered. This recovery is not yet
-  implemented; deployed end-to-end verification remains outstanding.
+  implemented; deployed end-to-end verification remains outstanding. An
+  internal persistence foundation now reserves one request per balance and
+  fences delayed preparation after discard with a durable marker. It is not
+  connected to the API, UI or financial mutations. Execution and discard
+  still need a shared atomic guard, completed-outcome acknowledgement, capacity
+  limits that retain fencing markers for the profile's lifetime, and
+  cross-device and deletion-race verification before this foundation can be
+  used.
 - [ ] Verify owner isolation, backdated events, negative-balance
   checks, concurrent writes/deletes, idempotency and real Cosmos workflows.
 
@@ -134,11 +141,14 @@ These tasks are not complete and do not authorize enabling financial writes.
 
 ## Last verification
 
-- Three opt-in store tests passed against development Azure Cosmos using the
+- Five opt-in store tests passed against development Azure Cosmos using the
   new shared container, with synthetic records cleaned up: authentication and
   accounts; owner isolation, concurrent journey creation, replay, ledger paging,
-  undo and audit; and a profile-deletion race. These checks do not exercise the
-  deployed API, browser, TTL expiry, or server-backed recovery.
+  undo and audit; same-key concurrent creation and removal retries; and a
+  profile-deletion race. The fifth checks the internal recovery preparation and
+  discard foundation, including delayed requests and profile deletion. These
+  checks do not exercise the deployed API, browser, TTL expiry, or a complete
+  server-backed recovery workflow.
 - 20 focused journey-store tests passed, including rejection of negative
   intermediate cash even when the final balance is nonnegative, and a
   conditional creation conflict. These are mocked Cosmos tests.

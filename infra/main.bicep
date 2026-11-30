@@ -18,6 +18,7 @@ param githubRepository string = 'chhilar2@307834270/khata@1466709897'
 param githubEnvironment string = 'development'
 
 var suffix = uniqueString(resourceGroup().id)
+var developmentSettings = loadJsonContent('./development.settings.json')
 var blobOwnerRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
 var blobContributorRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
 var monitoringRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '3913510d-42f4-4e42-8a64-420c390055eb')
@@ -342,6 +343,8 @@ resource appSettings 'Microsoft.Web/sites/config@2024-04-01' = {
     Cosmos__Endpoint: cosmos.properties.documentEndpoint
     Cosmos__Database: database.name
     Cosmos__Container: dataContainer.name
+    FinancialFeatures__Enabled: string(developmentSettings.financialFeaturesEnabled)
+    HistoricalJourney__Enabled: string(developmentSettings.historicalJourneyEnabled)
   }
 }
 

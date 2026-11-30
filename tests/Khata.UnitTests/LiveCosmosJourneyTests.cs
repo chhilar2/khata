@@ -5,6 +5,8 @@ using Khata.Investments;
 using Microsoft.Azure.Cosmos;
 using System.Net;
 using JourneyAudit = Khata.Infrastructure.CosmosBalanceStore.HistoricalJourneyAudit;
+using RecoveryRequest = Khata.Infrastructure.CosmosBalanceStore.JourneyRecoveryRequest;
+using RecoveryStatus = Khata.Infrastructure.CosmosBalanceStore.JourneyRecoveryStatus;
 
 namespace Khata.UnitTests;
 
@@ -19,6 +21,123 @@ public sealed class LiveCosmosFactAttribute : FactAttribute
 
 public class LiveCosmosJourneyTests
 {
+    [LiveCosmosFact]
+    public async Task RecoveryPreparationAndDiscardFenceDelayedAndConcurrentRequests()
+    {
+        var owner = "khata-live-test-" + Guid.NewGuid().ToString("N");
+        using var client = CreateClient();
+        var container = GetContainer(client);
+        var profiles = new CosmosManagedProfileStore(container, TimeProvider.System);
+        var balances = new CosmosBalanceStore(container, TimeProvider.System);
+        try
+        {
+            var profile = Assert.IsType<ManagedProfile>((await profiles.CreateAsync(
+                owner, Guid.NewGuid(), new ManagedProfileFields("Synthetic recovery race", null), default)).Profile);
+            var balance = Assert.IsType<Balance>(await balances.GetForProfileAsync(owner, profile.Id, default));
+            var first = new RecoveryRequest(Guid.NewGuid(), "create", balance.Version, """{"name":"first"}""", null);
+            var second = new RecoveryRequest(Guid.NewGuid(), "create", balance.Version, """{"name":"second"}""", null);
+            var prepared = await Task.WhenAll(
+                balances.PrepareJourneyRecoveryAsync(owner, balance.Id, first, default),
+                balances.PrepareJourneyRecoveryAsync(owner, balance.Id, second, default));
+            var winner = Assert.Single(prepared, result => result.Status == RecoveryStatus.Prepared).Request!;
+            var loser = winner == first ? second : first;
+            Assert.Single(prepared, result => result.Status == RecoveryStatus.Conflict);
+            Assert.Equal(winner, (await balances.GetJourneyRecoveryAsync(owner, balance.Id, default)).Request);
+            Assert.Equal(RecoveryStatus.Missing, (await balances.GetJourneyRecoveryAsync(owner + "-other", balance.Id, default)).Status);
+            Assert.Equal(RecoveryStatus.Prepared, (await balances.PrepareJourneyRecoveryAsync(owner, balance.Id, winner, default)).Status);
+            Assert.Equal(RecoveryStatus.Conflict, (await balances.PrepareJourneyRecoveryAsync(
+                owner, balance.Id, winner with { Body = """{"name":"changed"}""" }, default)).Status);
+            Assert.Equal(RecoveryStatus.Discarded, (await balances.DiscardJourneyRecoveryAsync(owner, balance.Id, winner.RequestId, default)).Status);
+            Assert.Equal(RecoveryStatus.Discarded, (await balances.PrepareJourneyRecoveryAsync(owner, balance.Id, winner, default)).Status);
+            Assert.Equal(RecoveryStatus.Missing, (await balances.GetJourneyRecoveryAsync(owner, balance.Id, default)).Status);
+            Assert.Equal(RecoveryStatus.Prepared, (await balances.PrepareJourneyRecoveryAsync(owner, balance.Id, loser, default)).Status);
+            Assert.Equal(RecoveryStatus.Discarded, (await balances.DiscardJourneyRecoveryAsync(owner, balance.Id, loser.RequestId, default)).Status);
+
+            var delayed = new RecoveryRequest(Guid.NewGuid(), "undo", balance.Version, null, Guid.NewGuid().ToString("N"));
+            Assert.Equal(RecoveryStatus.Discarded, (await balances.DiscardJourneyRecoveryAsync(owner, balance.Id, delayed.RequestId, default)).Status);
+            Assert.Equal(RecoveryStatus.Discarded, (await balances.PrepareJourneyRecoveryAsync(owner, balance.Id, delayed, default)).Status);
+
+            var raced = new RecoveryRequest(Guid.NewGuid(), "create", balance.Version, """{"name":"race"}""", null);
+            await Task.WhenAll(
+                balances.PrepareJourneyRecoveryAsync(owner, balance.Id, raced, default),
+                balances.DiscardJourneyRecoveryAsync(owner, balance.Id, raced.RequestId, default));
+            Assert.Equal(RecoveryStatus.Discarded, (await balances.DiscardJourneyRecoveryAsync(owner, balance.Id, raced.RequestId, default)).Status);
+            Assert.Equal(RecoveryStatus.Discarded, (await balances.PrepareJourneyRecoveryAsync(owner, balance.Id, raced, default)).Status);
+            Assert.Equal(RecoveryStatus.Missing, (await balances.GetJourneyRecoveryAsync(owner, balance.Id, default)).Status);
+
+            var beforeDeletion = new RecoveryRequest(Guid.NewGuid(), "create", balance.Version, """{"name":"delete"}""", null);
+            Assert.Equal(RecoveryStatus.Prepared, (await balances.PrepareJourneyRecoveryAsync(owner, balance.Id, beforeDeletion, default)).Status);
+            for (var attempt = 0; attempt < 20; attempt++)
+            {
+                var current = await profiles.GetAsync(owner, profile.Id, default);
+                if (current is null) break;
+                var deletion = await profiles.DeleteAsync(owner, profile.Id, current.Version, default);
+                Assert.Contains(deletion.Status, new[]
+                {
+                    ProfileWriteStatus.Deleted, ProfileWriteStatus.DeletionPending, ProfileWriteStatus.Conflict, ProfileWriteStatus.Missing
+                });
+            }
+            Assert.Null(await profiles.GetAsync(owner, profile.Id, default));
+            Assert.Equal(RecoveryStatus.Missing, (await balances.PrepareJourneyRecoveryAsync(owner, balance.Id, beforeDeletion, default)).Status);
+            Assert.Equal(RecoveryStatus.Missing, (await balances.DiscardJourneyRecoveryAsync(owner, balance.Id, beforeDeletion.RequestId, default)).Status);
+        }
+        finally
+        {
+            await CleanupPartition(container, owner);
+        }
+    }
+
+    [LiveCosmosFact]
+    public async Task ConcurrentRetriesCreateAndUndoOnlyOneJourney()
+    {
+        var owner = "khata-live-test-" + Guid.NewGuid().ToString("N");
+        using var client = CreateClient();
+        var container = GetContainer(client);
+        var profiles = new CosmosManagedProfileStore(container, TimeProvider.System);
+        var balances = new CosmosBalanceStore(container, TimeProvider.System);
+        try
+        {
+            var profile = Assert.IsType<ManagedProfile>((await profiles.CreateAsync(
+                owner, Guid.NewGuid(), new ManagedProfileFields("Synthetic retry race", null), default)).Profile);
+            var balance = Assert.IsType<Balance>(await balances.GetForProfileAsync(owner, profile.Id, default));
+            balance = Assert.IsType<Balance>((await balances.SetCurrencyAsync(owner, balance.Id, "USD", balance.Version, default)).Balance);
+            var date = DateOnly.FromDateTime(DateTime.UtcNow).AddYears(-1);
+            var terms = FixedRateInvestmentType.Serialize(5m, CompoundingModel.Annually);
+            var createKey = Guid.NewGuid();
+            Task<HistoricalJourneyWriteResult> Create(decimal payout = 20m, string? requestOwner = null) =>
+                balances.RecordHistoricalJourneyAsync(requestOwner ?? owner, balance.Id, createKey,
+                    "Synthetic retry", null, date, date, payout, terms, balance.Version, default);
+
+            var creates = await Task.WhenAll(Create(), Create());
+            Assert.Single(creates, result => result.Status == HistoricalJourneyWriteStatus.Created);
+            Assert.Single(creates, result => result.Status == HistoricalJourneyWriteStatus.Replayed);
+            var journey = Assert.IsType<HistoricalJourney>(creates[0].Journey);
+            Assert.All(creates, result => Assert.Equal(journey.Id, result.Journey!.Id));
+            Assert.Equal(HistoricalJourneyWriteStatus.Conflict, (await Create(21m)).Status);
+            Assert.Equal(HistoricalJourneyWriteStatus.Missing, (await Create(requestOwner: owner + "-other")).Status);
+            var ledger = Assert.IsType<LedgerPage>(await balances.ListLedgerAsync(owner, balance.Id, null, default));
+            Assert.Equal(2, ledger.Items.Count);
+
+            balance = Assert.IsType<Balance>(await balances.GetAsync(owner, balance.Id, default));
+            var undoKey = Guid.NewGuid();
+            Task<HistoricalJourneyUndoResult> Undo() =>
+                balances.UndoHistoricalJourneyAsync(owner, balance.Id, journey.Id, undoKey, balance.Version, default);
+            var undos = await Task.WhenAll(Undo(), Undo());
+            Assert.Single(undos, result => result.Status == HistoricalJourneyUndoStatus.Undone);
+            Assert.Single(undos, result => result.Status == HistoricalJourneyUndoStatus.Replayed);
+            var undo = Assert.IsType<HistoricalJourneyUndo>(undos[0].Undo);
+            Assert.All(undos, result => Assert.Equal(undo.AuditId, result.Undo!.AuditId));
+            Assert.Equal(journey.Id, (await container.ReadItemAsync<JourneyAudit>(undo.AuditId, new PartitionKey(owner))).Resource.Journey.Id);
+            Assert.Empty(Assert.IsType<LedgerPage>(await balances.ListLedgerAsync(owner, balance.Id, null, default)).Items);
+            Assert.Null(await balances.GetGigAsync(owner, balance.Id, journey.Gig.Id, default));
+            Assert.Null(await balances.GetInvestmentAsync(owner, balance.Id, journey.Investment.Id, default));
+        }
+        finally
+        {
+            await CleanupPartition(container, owner);
+        }
+    }
+
     [LiveCosmosFact]
     public async Task JourneyCreationPaginationConcurrencyUndoAndAuditUseRealCosmos()
     {

@@ -8,7 +8,7 @@ using ProfileDocument = Khata.Infrastructure.CosmosManagedProfileStore.Document;
 
 namespace Khata.Infrastructure;
 
-public sealed class CosmosBalanceStore(Container container, TimeProvider clock, InvestmentTypeRegistry? investmentTypes = null) : IBalanceStore
+public sealed partial class CosmosBalanceStore(Container container, TimeProvider clock, InvestmentTypeRegistry? investmentTypes = null) : IBalanceStore
 {
     private readonly InvestmentTypeRegistry investments = investmentTypes ?? InvestmentTypeRegistry.Default;
 

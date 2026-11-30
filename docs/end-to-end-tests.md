@@ -63,9 +63,11 @@ dotnet test tests/Khata.UnitTests/Khata.UnitTests.csproj \
 ```
 
 These checks cover authentication and account persistence, owner isolation,
-journey creation and replay, concurrent creation, chronological pagination,
-undo and audit, and a profile-deletion race. They do not verify deployed API
-routing, browser workflows, TTL expiry, every race, or server-backed recovery.
+journey creation and replay, concurrent creation and same-key creation/undo
+retries, chronological pagination, undo and audit, and a profile-deletion race.
+They also check internal recovery preparation and discard fencing; this is not
+yet connected to journey execution. They do not verify deployed API routing,
+browser workflows, TTL expiry, every race, or complete server-backed recovery.
 Without the explicit opt-in, these tests are skipped.
 
 ## Notes
