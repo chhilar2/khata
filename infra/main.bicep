@@ -164,29 +164,12 @@ resource database 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2024-05-15
   }
 }
 
-resource authContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
+resource dataContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
   parent: database
-  name: 'authentication'
+  name: 'khata-data'
   properties: {
     resource: {
-      id: 'authentication'
-      partitionKey: {
-        paths: [
-          '/id'
-        ]
-        kind: 'Hash'
-      }
-      defaultTtl: -1
-    }
-  }
-}
-
-resource managedProfilesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = {
-  parent: database
-  name: 'managed-profiles'
-  properties: {
-    resource: {
-      id: 'managed-profiles'
+      id: 'khata-data'
       partitionKey: {
         paths: [
           '/ownerId'
@@ -199,46 +182,25 @@ resource managedProfilesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlData
 }
 
 var cosmosDataContributor = '${cosmos.id}/sqlRoleDefinitions/00000000-0000-0000-0000-000000000002'
-var authScope = '${cosmos.id}/dbs/${database.name}/colls/${authContainer.name}'
-var managedProfilesScope = '${cosmos.id}/dbs/${database.name}/colls/${managedProfilesContainer.name}'
+var dataScope = '${cosmos.id}/dbs/${database.name}/colls/${dataContainer.name}'
 
 resource runtimeCosmosRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-05-15' = {
   parent: cosmos
-  name: guid(cosmos.id, runtimeIdentity.id, authScope)
+  name: guid(cosmos.id, runtimeIdentity.id, dataScope)
   properties: {
     principalId: runtimeIdentity.properties.principalId
     roleDefinitionId: cosmosDataContributor
-    scope: authScope
+    scope: dataScope
   }
 }
 
 resource developerCosmosRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-05-15' = {
   parent: cosmos
-  name: guid(cosmos.id, developerPrincipalId, authScope)
+  name: guid(cosmos.id, developerPrincipalId, dataScope)
   properties: {
     principalId: developerPrincipalId
     roleDefinitionId: cosmosDataContributor
-    scope: authScope
-  }
-}
-
-resource runtimeProfilesRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-05-15' = {
-  parent: cosmos
-  name: guid(cosmos.id, runtimeIdentity.id, managedProfilesScope)
-  properties: {
-    principalId: runtimeIdentity.properties.principalId
-    roleDefinitionId: cosmosDataContributor
-    scope: managedProfilesScope
-  }
-}
-
-resource developerProfilesRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-05-15' = {
-  parent: cosmos
-  name: guid(cosmos.id, developerPrincipalId, managedProfilesScope)
-  properties: {
-    principalId: developerPrincipalId
-    roleDefinitionId: cosmosDataContributor
-    scope: managedProfilesScope
+    scope: dataScope
   }
 }
 
@@ -360,7 +322,6 @@ resource api 'Microsoft.Web/sites@2024-04-01' = {
   dependsOn: [
     hostRuntimeRole
     runtimeCosmosRole
-    runtimeProfilesRole
     telemetryRole
   ]
 }
@@ -380,7 +341,7 @@ resource appSettings 'Microsoft.Web/sites/config@2024-04-01' = {
     Auth__ManagedIdentityClientId: runtimeIdentity.properties.clientId
     Cosmos__Endpoint: cosmos.properties.documentEndpoint
     Cosmos__Database: database.name
-    Cosmos__Container: authContainer.name
+    Cosmos__Container: dataContainer.name
   }
 }
 

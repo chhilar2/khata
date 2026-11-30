@@ -11,7 +11,7 @@
     "Auth__LocalLoginEnabled": "true",
     "Cosmos__Endpoint": "https://localhost:8081/",
     "Cosmos__Database": "khata-local",
-    "Cosmos__Container": "authentication",
+    "Cosmos__Container": "khata-data",
     "FinancialFeatures__Enabled": "true"
   }
 }

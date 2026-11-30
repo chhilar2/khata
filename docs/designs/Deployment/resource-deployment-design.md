@@ -37,7 +37,8 @@ deployment. Bicep is declarative; no separate Terraform state is needed.
 2. Grant it Cosmos DB's **data-plane** Data Contributor role at the needed
    container scope, including SDK metadata access; normal Azure management
    roles alone do not grant item access. Configure Cosmos with one write
-   region, Strong consistency, `/id` partitioning, and per-item TTL enabled.
+   region, Strong consistency, a shared `/ownerId`-partitioned container, and
+   per-item TTL enabled.
 3. Give the runtime identity the Functions host's required storage data
    permissions, including Storage Blob Data Owner for host storage. Give it
    Storage Blob Data Contributor on Flex deployment storage and Monitoring

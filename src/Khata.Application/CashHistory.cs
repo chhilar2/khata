@@ -8,7 +8,7 @@ public sealed record CashHistoryPoint(CashHistoryEvent Event, long CashAfterCent
 
 public static class CashHistory
 {
-    public static IReadOnlyList<CashHistoryPoint> Reconstruct(IEnumerable<CashHistoryEvent> events)
+    public static IReadOnlyList<CashHistoryPoint> Reconstruct(IEnumerable<CashHistoryEvent> events, bool allowNegative = false)
     {
         ArgumentNullException.ThrowIfNull(events);
         var items = events.ToArray();
@@ -34,7 +34,7 @@ public static class CashHistory
             balance = checked(balance + item.AmountCents);
             if (!FinancialAmounts.IsRepresentable(balance))
                 throw new OverflowException("Cash history exceeds the supported balance range.");
-            if (balance < 0)
+            if (balance < 0 && !allowNegative)
                 throw new InvalidOperationException("Cash history would have a negative balance.");
             result.Add(new CashHistoryPoint(item, balance));
         }

@@ -66,7 +66,7 @@ builder.Services.AddSingleton<IManagedProfileStore>(services =>
 {
     var settings = services.GetRequiredService<AuthSettings>();
     return new CosmosManagedProfileStore(services.GetRequiredService<CosmosClient>()
-        .GetContainer(settings.CosmosDatabase, "managed-profiles"),
+        .GetContainer(settings.CosmosDatabase, settings.CosmosContainer),
         services.GetRequiredService<TimeProvider>());
 });
 builder.Services.AddSingleton(InvestmentTypeRegistry.Default);
@@ -74,7 +74,7 @@ builder.Services.AddSingleton<IBalanceStore>(services =>
 {
     var settings = services.GetRequiredService<AuthSettings>();
     return new CosmosBalanceStore(services.GetRequiredService<CosmosClient>()
-        .GetContainer(settings.CosmosDatabase, "managed-profiles"), services.GetRequiredService<TimeProvider>(),
+        .GetContainer(settings.CosmosDatabase, settings.CosmosContainer), services.GetRequiredService<TimeProvider>(),
         services.GetRequiredService<InvestmentTypeRegistry>());
 });
 builder.Services.AddSingleton<AuthenticationService>();
@@ -104,8 +104,6 @@ static CosmosClient CreateEmulatorClient(AuthSettings settings)
 
     var database = client.CreateDatabaseIfNotExistsAsync(settings.CosmosDatabase).GetAwaiter().GetResult().Database;
     database.CreateContainerIfNotExistsAsync(
-        new ContainerProperties(settings.CosmosContainer, "/id") { DefaultTimeToLive = -1 }).GetAwaiter().GetResult();
-    database.CreateContainerIfNotExistsAsync(
-        new ContainerProperties("managed-profiles", "/ownerId") { DefaultTimeToLive = -1 }).GetAwaiter().GetResult();
+        new ContainerProperties(settings.CosmosContainer, "/ownerId") { DefaultTimeToLive = -1 }).GetAwaiter().GetResult();
     return client;
 }

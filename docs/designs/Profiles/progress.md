@@ -6,8 +6,8 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
 
 ## Implemented
 
-- Each new managed profile is created atomically with an empty balance;
-  existing profiles initialize one on first balance lookup.
+- Each managed profile is created atomically with an empty balance; reads do
+  not initialize missing balances.
 - Owner-scoped APIs exist for balance discovery, USD currency setup, cash
   lookup, ledger listing and entry lookup, and manual deposit/withdrawal.
   Cash adjustments use conditional updates, transactional ledger entries and
@@ -35,7 +35,7 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
   and a link to profile editing and deletion. Available individual investment
   values and growth are shown with their valuation dates; aggregate values
   remain unavailable. Standalone historical investment creation has been
-  retired; previously recorded investments remain visible. When a balance has
+  removed. When a balance has
   no currency, parents can set it to USD separately in profile editing;
   investment views link there and explain the requirement. The guided
   create-and-fund flow is not yet available.
@@ -52,38 +52,39 @@ opening position with no ledger. The parent can remove an incorrectly
 recorded journey as a whole; its events leave normal views and an audit trail
 remains. Standalone historical gig or investment entry, individual historical
 event deletion and linking an investment already recorded separately are out
-of scope. Previously saved standalone investments must not be silently changed
-or removed.
+of scope. The new container starts empty; existing records are not migrated.
 
-- [ ] **Partially implemented:** A cash-history rule reconstructs balances
-  from zero by effective date, recording time, transaction ID and sequence,
-  grouping same-date journey events and rejecting negative or out-of-range
-  balances. The journey store validates legacy and dated entries against the
-  current cash projection. Paginated chronological reads and compatibility
-  with recorded-order snapshots remain unfinished.
-- [ ] **Partially implemented:** The reconstruction rule rejects negative
-  historical balances. Apply it to creation and deletion, and reconcile the
-  existing payout-reversal rule.
+- [ ] **Partially implemented:** Ledger list and detail reads reconstruct
+  chronological cash from explicitly dated events, validate the projection,
+  and detect changed history between pages. Mutation receipts expose their
+  original recorded snapshots separately. This changes the ledger contract;
+  real Cosmos consistency, deletion races and full-history read costs require
+  verification before rollout.
+- [x] Journey creation and removal reject any negative intermediate historical
+  balance, even if current cash is nonnegative. Ledger reads still display
+  negative balances caused by existing payout reversals.
 - [ ] **Partially implemented:** The owner-scoped store creates the gig,
   historical payout, investment, funding entry, journey and receipt in one
   conditional batch, with matching retries and history validation. A gated API
   and UI are present. `HistoricalJourney__Enabled` defaults to false independently
-  of `FinancialFeatures__Enabled`; keep it disabled until chronological reads,
-  live Cosmos verification and rollout checks are complete.
+  of `FinancialFeatures__Enabled`; keep it disabled until live Cosmos
+  verification of the deployed API and rollout checks are complete.
 - [ ] **Partially implemented:** The owner-scoped store conditionally removes
   the linked journey, gig, investment and ledger entries in one batch, retaining
   an audit snapshot and idempotency receipt. It validates dependencies and
   reconstructs cash history before deletion. A gated undo API and confirmation
-  UI are present; live Cosmos verification remains outstanding.
-- [x] Retire standalone historical investment creation while allowing matching
-  previously committed requests to replay and preserving existing records.
-  Older API versions must be drained before this restriction is effective.
+  UI are present; deployed API verification remains outstanding.
+- [x] Remove standalone historical investment creation and its replay-only
+  path. Older API versions must be drained before this restriction is effective.
 - [ ] **Partially implemented:** Option B provides a one-page guided form,
   live preview, review and whole-journey removal. Same-tab pending requests
   retain their exact key and payload for retry; clearing recovery requires an
-  explicit warning and confirmation. Cross-tab or lost-session reconciliation
-  and live end-to-end verification remain outstanding.
-- [ ] Verify owner isolation, legacy data, backdated events, negative-balance
+  explicit warning and confirmation. Implement server-backed recovery with one
+  unresolved request per profile, visible and resumable across devices; new
+  journey actions wait until it is resolved or explicitly discarded. A request
+  that never reaches the server cannot be recovered. This recovery is not yet
+  implemented; deployed end-to-end verification remains outstanding.
+- [ ] Verify owner isolation, backdated events, negative-balance
   checks, concurrent writes/deletes, idempotency and real Cosmos workflows.
 
 ### Investment creation and growth experience
@@ -123,7 +124,7 @@ These tasks are not complete and do not authorize enabling financial writes.
    and investment pages with gated financial write, transfer and gig flows.
 4. Verify all financial write contracts and rollout compatibility, including
    idempotency, monetary limits and precision, deletion races, stale versions,
-   concurrent operations, legacy profile migration and receipt cleanup.
+   concurrent operations, the new container and receipt cleanup.
 5. Test against development Cosmos and the deployed routing/authentication
    stack; verify real profile workflows and mobile UI. Review privacy, backup
    retention and recovery before release.
@@ -133,6 +134,22 @@ These tasks are not complete and do not authorize enabling financial writes.
 
 ## Last verification
 
+- Three opt-in store tests passed against development Azure Cosmos using the
+  new shared container, with synthetic records cleaned up: authentication and
+  accounts; owner isolation, concurrent journey creation, replay, ledger paging,
+  undo and audit; and a profile-deletion race. These checks do not exercise the
+  deployed API, browser, TTL expiry, or server-backed recovery.
+- 20 focused journey-store tests passed, including rejection of negative
+  intermediate cash even when the final balance is nonnegative, and a
+  conditional creation conflict. These are mocked Cosmos tests.
+- Consolidation targets a single `/ownerId`-partitioned `khata-data`
+  container; old containers are not deleted or migrated. The unit suite,
+  solution and frontend builds, and Bicep compilation passed. The new
+  container and selected store workflows were tested in development Azure;
+  deployed API, TTL and routing verification remain outstanding.
+- Chronological ledger store and API tests and the frontend production build
+  passed. Mocked browser checks covered dates, balances, pagination, changed and
+  invalid history, and a mobile viewport. Live Cosmos has not been tested.
 - Frontend production build and mocked browser checks covered the gated form,
   USD requirement, validation, exact save and undo retries after reload,
   uncertain outcomes, stale-version reconfirmation, changed investment details,

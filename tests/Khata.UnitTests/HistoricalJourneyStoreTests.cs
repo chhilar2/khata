@@ -33,7 +33,8 @@ public class HistoricalJourneyStoreTests
         SetupHistory(container, new LedgerDocument
         {
             Id = "deposit", OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId, Operation = "deposit",
-            AmountCents = 1000, CashAfterCents = 1000, CreatedAt = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero)
+            AmountCents = 1000, CashAfterCents = 1000, CreatedAt = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            EffectiveOn = new DateOnly(2025, 1, 1), TransactionId = "deposit", Sequence = 0
         });
         var batch = new Mock<TransactionalBatch>();
         container.Setup(c => c.CreateTransactionalBatch(new PartitionKey("owner"))).Returns(batch.Object);
@@ -87,7 +88,12 @@ public class HistoricalJourneyStoreTests
         Assert.Equal(2, entries.Count);
         Assert.Equal(new long[] { 2000, -2000 }, entries.Select(item => item.AmountCents));
         Assert.Equal(new long[] { 2000, 0 }, entries.Select(item => item.CashAfterCents));
-        Assert.All(entries, item => { Assert.Equal(EffectiveDate, item.EffectiveOn); Assert.Equal(journey.Id, item.TransactionId); });
+        Assert.All(entries, item =>
+        {
+            Assert.Equal(EffectiveDate, item.EffectiveOn);
+            Assert.Equal(journey.Id, item.TransactionId);
+            Assert.True(item.Historical);
+        });
         Assert.Equal(new int?[] { 0, 1 }, entries.Select(item => item.Sequence));
         Assert.Equal(journey.PayoutEntryId, entries[0].Id);
         Assert.Equal(journey.FundingEntryId, entries[1].Id);
@@ -135,6 +141,33 @@ public class HistoricalJourneyStoreTests
         container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
     }
 
+    [Fact]
+    public async Task CreationConditionalBatchRejectsConcurrentMutation()
+    {
+        var fixture = SetupUndo();
+        var batch = new Mock<TransactionalBatch>();
+        fixture.Container.Setup(c => c.CreateTransactionalBatch(new PartitionKey("owner"))).Returns(batch.Object);
+        batch.Setup(b => b.ReplaceItem(It.IsAny<string>(), It.IsAny<ProfileDocument>(),
+            It.Is<TransactionalBatchItemRequestOptions>(o => o.IfMatchEtag == "\"profile\""))).Returns(batch.Object);
+        batch.Setup(b => b.ReplaceItem(BalanceId, fixture.Balance,
+            It.Is<TransactionalBatchItemRequestOptions>(o => o.IfMatchEtag == "\"balance\""))).Returns(batch.Object);
+        batch.Setup(b => b.CreateItem(It.IsAny<GigDocument>(), It.IsAny<TransactionalBatchItemRequestOptions>())).Returns(batch.Object);
+        batch.Setup(b => b.CreateItem(It.IsAny<InvestmentDocument>(), It.IsAny<TransactionalBatchItemRequestOptions>())).Returns(batch.Object);
+        batch.Setup(b => b.CreateItem(It.IsAny<JourneyDocument>(), It.IsAny<TransactionalBatchItemRequestOptions>())).Returns(batch.Object);
+        batch.Setup(b => b.CreateItem(It.IsAny<LedgerDocument>(), It.IsAny<TransactionalBatchItemRequestOptions>())).Returns(batch.Object);
+        batch.Setup(b => b.CreateItem(It.IsAny<Receipt>(), It.IsAny<TransactionalBatchItemRequestOptions>())).Returns(batch.Object);
+        var response = new Mock<TransactionalBatchResponse>();
+        response.SetupGet(r => r.StatusCode).Returns(HttpStatusCode.PreconditionFailed);
+        batch.Setup(b => b.ExecuteAsync(It.IsAny<CancellationToken>())).ReturnsAsync(response.Object);
+
+        var result = await new CosmosBalanceStore(fixture.Container.Object, new FixedClock())
+            .RecordHistoricalJourneyAsync("owner", BalanceId, RequestId, "Chores", null,
+                GigStartDate, EffectiveDate, 20m, Terms, "\"balance\"", default);
+
+        Assert.Equal(HistoricalJourneyWriteStatus.Conflict, result.Status);
+        batch.Verify(b => b.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Theory]
     [InlineData(-100L, -100L, HistoricalJourneyWriteStatus.InvalidHistory)]
     [InlineData(FinancialAmounts.MaxCents, FinancialAmounts.MaxCents, HistoricalJourneyWriteStatus.LimitExceeded)]
@@ -146,7 +179,8 @@ public class HistoricalJourneyStoreTests
         SetupHistory(container, new LedgerDocument
         {
             Id = "legacy", OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId, Operation = "deposit",
-            AmountCents = existingMovement, CashAfterCents = currentCash, CreatedAt = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero)
+            AmountCents = existingMovement, CashAfterCents = currentCash, CreatedAt = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            EffectiveOn = new DateOnly(2025, 1, 1), TransactionId = "legacy", Sequence = 0
         });
 
         var result = await new CosmosBalanceStore(container.Object, new FixedClock()).RecordHistoricalJourneyAsync(
@@ -361,16 +395,16 @@ public class HistoricalJourneyStoreTests
     public async Task UndoRejectsDependentEntriesAndInvalidHistoryWithoutWriting()
     {
         var fixture = SetupUndo();
-        var dependency = LegacyEntry("dependent", 100, sourceId: "investment");
+        var dependency = OrdinaryEntry("dependent", 100, sourceId: "investment");
         SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, dependency);
         var store = new CosmosBalanceStore(fixture.Container.Object, new FixedClock());
         var dependent = await store.UndoHistoricalJourneyAsync("owner", BalanceId, "journey", RequestId, "\"balance\"", default);
 
-        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, LegacyEntry("withdrawal", -100));
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, OrdinaryEntry("withdrawal", -100));
         var negative = await store.UndoHistoricalJourneyAsync("owner", BalanceId, "journey", RequestId, "\"balance\"", default);
-        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, LegacyEntry("duplicate", 0), LegacyEntry("duplicate", 0));
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, OrdinaryEntry("duplicate", 0), OrdinaryEntry("duplicate", 0));
         var duplicate = await store.UndoHistoricalJourneyAsync("owner", BalanceId, "journey", RequestId, "\"balance\"", default);
-        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, LegacyEntry("deposit", 100));
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, OrdinaryEntry("deposit", 100));
         var projectionMismatch = await store.UndoHistoricalJourneyAsync("owner", BalanceId, "journey", RequestId, "\"balance\"", default);
 
         Assert.Equal(HistoricalJourneyUndoStatus.Conflict, dependent.Status);
@@ -434,6 +468,144 @@ public class HistoricalJourneyStoreTests
         fixture.Container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
     }
 
+    [Fact]
+    public async Task CashHistoryPagesByEffectiveDateAndReconstructsBalancesAcrossOrdinaryAndJourneyEntries()
+    {
+        var fixture = SetupUndo();
+        fixture.Balance.CashCents = 2600;
+        var deposits = Enumerable.Range(0, 26).Select(index => new LedgerDocument
+        {
+            Id = $"deposit-{index:D2}", OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId,
+            Operation = "deposit", AmountCents = 100, CashAfterCents = 9999,
+            CreatedAt = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero).AddDays(index),
+            EffectiveOn = new DateOnly(2025, 1, 1).AddDays(index), TransactionId = $"deposit-{index:D2}", Sequence = 0
+        }).ToArray();
+        SetupHistory(fixture.Container, [.. deposits, fixture.Funding, fixture.Payout]);
+        var store = new CosmosBalanceStore(fixture.Container.Object, new FixedClock());
+
+        var first = await store.ListLedgerAsync("owner", BalanceId, null, default);
+        Assert.NotNull(first);
+        Assert.Equal(25, first.Items.Count);
+        Assert.Equal("deposit-25", first.Items[0].Id);
+        Assert.Equal(26m, first.Items[0].CashAfter);
+        Assert.Equal(new DateOnly(2025, 1, 26), first.Items[0].EffectiveOn);
+        Assert.False(first.Items[0].Historical);
+        Assert.NotNull(first.ContinuationToken);
+
+        var second = await store.ListLedgerAsync("owner", BalanceId, first.ContinuationToken, default);
+        Assert.NotNull(second);
+        Assert.Equal(new[] { "deposit-00", "funding", "payout" }, second.Items.Select(item => item.Id));
+        Assert.Equal(new[] { 1m, 0m, 20m }, second.Items.Select(item => item.CashAfter));
+        Assert.Equal(new[] { 0, 1, 0 }, second.Items.Select(item => item.Sequence));
+        Assert.Equal(EffectiveDate, second.Items[1].EffectiveOn);
+        Assert.True(second.Items[1].Historical);
+        Assert.Equal(Now, second.Items[1].RecordedAt);
+        Assert.Null(second.ContinuationToken);
+        var single = await store.GetLedgerEntryAsync("owner", BalanceId, "payout", default);
+        Assert.Equal(second.Items[2], single);
+        Assert.Null(await store.GetLedgerEntryAsync("owner", BalanceId, "missing", default));
+    }
+
+    [Fact]
+    public async Task CashHistoryRejectsStaleAndForeignCursorsAndChangesDuringRead()
+    {
+        var fixture = SetupUndo();
+        fixture.Balance.CashCents = 2600;
+        var deposits = Enumerable.Range(0, 26).Select(index => new LedgerDocument
+        {
+            Id = $"deposit-{index:D2}", OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId,
+            Operation = "deposit", AmountCents = 100, CreatedAt = Now.AddDays(-index),
+            EffectiveOn = DateOnly.FromDateTime(Now.AddDays(-index).UtcDateTime), TransactionId = $"deposit-{index:D2}", Sequence = 0
+        }).ToArray();
+        SetupHistory(fixture.Container, [.. deposits, fixture.Payout, fixture.Funding]);
+        var store = new CosmosBalanceStore(fixture.Container.Object, new FixedClock());
+        var first = await store.ListLedgerAsync("owner", BalanceId, null, default);
+        var token = first!.ContinuationToken!;
+        await Assert.ThrowsAsync<InvalidBalanceContinuationException>(() => store.ListLedgerAsync("owner", BalanceId, "not-valid!", default));
+        fixture.Container.Setup(c => c.ReadItemAsync<BalanceDocument>(BalanceId, new PartitionKey("other"),
+            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Item(new BalanceDocument { Id = BalanceId, OwnerId = "other", ProfileId = ProfileId, CashCents = 2600 }, "\"balance\""));
+        fixture.Container.Setup(c => c.ReadItemAsync<ProfileDocument>(ProfileId, new PartitionKey("other"),
+            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Item(new ProfileDocument
+            {
+                Id = ProfileId, OwnerId = "other", Kind = "managed-profile", DisplayName = "Other",
+                BalanceId = BalanceId, CreatedAt = Now, UpdatedAt = Now
+            }, "\"profile\""));
+        await Assert.ThrowsAsync<InvalidBalanceContinuationException>(() => store.ListLedgerAsync("other", BalanceId, token, default));
+        fixture.Container.Setup(c => c.ReadItemAsync<BalanceDocument>(BalanceId, new PartitionKey("owner"),
+            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>())).ReturnsAsync(Item(fixture.Balance, "\"changed\""));
+        await Assert.ThrowsAsync<CashHistoryChangedException>(() => store.ListLedgerAsync("owner", BalanceId, token, default));
+
+        fixture.Container.Setup(c => c.ReadItemAsync<BalanceDocument>(BalanceId, new PartitionKey("owner"),
+            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>())).ReturnsAsync(Item(fixture.Balance, "\"balance\""));
+        deposits[0].CreatedAt = deposits[0].CreatedAt.AddHours(-1);
+        await Assert.ThrowsAsync<CashHistoryChangedException>(() => store.ListLedgerAsync("owner", BalanceId, token, default));
+        fixture.Container.SetupSequence(c => c.ReadItemAsync<BalanceDocument>(BalanceId, new PartitionKey("owner"),
+            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Item(fixture.Balance, "\"balance\"")).ReturnsAsync(Item(fixture.Balance, "\"changed\""));
+        await Assert.ThrowsAsync<CashHistoryChangedException>(() => store.ListLedgerAsync("owner", BalanceId, null, default));
+    }
+
+    [Fact]
+    public async Task CashHistoryDisplaysNegativeBalancesButRejectsInconsistentHistory()
+    {
+        var fixture = SetupUndo();
+        var store = new CosmosBalanceStore(fixture.Container.Object, new FixedClock());
+        var reversal = OrdinaryEntry("reversal", -100, "gig");
+        reversal.Operation = "gig-payout-reversal";
+        fixture.Balance.CashCents = -100;
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, reversal);
+        var negative = await store.ListLedgerAsync("owner", BalanceId, null, default);
+        Assert.Equal(-1m, negative!.Items[0].CashAfter);
+        fixture.Balance.CashCents = 0;
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, OrdinaryEntry("deposit", 100));
+        await Assert.ThrowsAsync<InvalidCashHistoryException>(() => store.ListLedgerAsync("owner", BalanceId, null, default));
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, OrdinaryEntry("duplicate", 0), OrdinaryEntry("duplicate", 0));
+        await Assert.ThrowsAsync<InvalidCashHistoryException>(() => store.ListLedgerAsync("owner", BalanceId, null, default));
+        var missingMetadata = OrdinaryEntry("missing-metadata", 0);
+        missingMetadata.EffectiveOn = null;
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, missingMetadata);
+        await Assert.ThrowsAsync<InvalidCashHistoryException>(() => store.ListLedgerAsync("owner", BalanceId, null, default));
+    }
+
+    [Fact]
+    public async Task JourneyWritesRejectHistoryMissingRequiredMetadata()
+    {
+        var fixture = SetupUndo();
+        var invalid = OrdinaryEntry("invalid", 0);
+        invalid.TransactionId = null;
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, invalid);
+        var store = new CosmosBalanceStore(fixture.Container.Object, new FixedClock());
+
+        var create = await store.RecordHistoricalJourneyAsync("owner", BalanceId, RequestId, "Chores", null,
+            GigStartDate, EffectiveDate, 20m, Terms, "\"balance\"", default);
+        var undo = await store.UndoHistoricalJourneyAsync("owner", BalanceId, "journey", RequestId, "\"balance\"", default);
+
+        Assert.Equal(HistoricalJourneyWriteStatus.InvalidHistory, create.Status);
+        Assert.Equal(HistoricalJourneyUndoStatus.InvalidHistory, undo.Status);
+        fixture.Container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task JourneyWritesRejectNegativeIntermediateCashEvenWhenCurrentCashIsNonnegative()
+    {
+        var fixture = SetupUndo();
+        var reversal = OrdinaryEntry("a-reversal", -100);
+        reversal.Operation = "gig-payout-reversal";
+        var deposit = OrdinaryEntry("z-deposit", 100);
+        SetupHistory(fixture.Container, fixture.Payout, fixture.Funding, reversal, deposit);
+        var store = new CosmosBalanceStore(fixture.Container.Object, new FixedClock());
+
+        var create = await store.RecordHistoricalJourneyAsync("owner", BalanceId, RequestId, "Chores", null,
+            GigStartDate, EffectiveDate, 20m, Terms, "\"balance\"", default);
+        var undo = await store.UndoHistoricalJourneyAsync("owner", BalanceId, "journey", RequestId, "\"balance\"", default);
+
+        Assert.Equal(HistoricalJourneyWriteStatus.InvalidHistory, create.Status);
+        Assert.Equal(HistoricalJourneyUndoStatus.InvalidHistory, undo.Status);
+        fixture.Container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
+    }
+
     private sealed record UndoFixture(Mock<Container> Container, BalanceDocument Balance, LedgerDocument Payout, LedgerDocument Funding);
 
     private static UndoFixture SetupUndo()
@@ -465,7 +637,7 @@ public class HistoricalJourneyStoreTests
         {
             Id = id, OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId, Operation = operation,
             SourceId = source, AmountCents = amount, CreatedAt = Now, EffectiveOn = EffectiveDate,
-            TransactionId = "journey", Sequence = sequence
+            TransactionId = "journey", Sequence = sequence, Historical = true
         };
         var payout = Entry("payout", "gig-payout", "gig", 2000, 0);
         var funding = Entry("funding", "investment-funding", "investment", -2000, 1);
@@ -483,10 +655,11 @@ public class HistoricalJourneyStoreTests
         return new UndoFixture(container, balance, payout, funding);
     }
 
-    private static LedgerDocument LegacyEntry(string id, long amount, string? sourceId = null) => new()
+    private static LedgerDocument OrdinaryEntry(string id, long amount, string? sourceId = null) => new()
     {
         Id = id, OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId, Operation = "deposit",
-        AmountCents = amount, SourceId = sourceId, CreatedAt = Now.AddDays(-1)
+        AmountCents = amount, SourceId = sourceId, CreatedAt = Now.AddDays(-1),
+        EffectiveOn = DateOnly.FromDateTime(Now.AddDays(-1).UtcDateTime), TransactionId = id, Sequence = 0
     };
 
     private static Mock<Container> SetupContainer(BalanceDocument balance)
@@ -504,13 +677,22 @@ public class HistoricalJourneyStoreTests
 
     private static void SetupHistory(Mock<Container> container, params LedgerDocument[] entries)
     {
-        var iterator = new Mock<FeedIterator<LedgerDocument>>();
-        var feed = new Mock<FeedResponse<LedgerDocument>>();
-        feed.Setup(f => f.GetEnumerator()).Returns(() => ((IEnumerable<LedgerDocument>)entries).GetEnumerator());
-        iterator.SetupSequence(i => i.HasMoreResults).Returns(true).Returns(false);
-        iterator.Setup(i => i.ReadNextAsync(It.IsAny<CancellationToken>())).ReturnsAsync(feed.Object);
         container.Setup(c => c.GetItemQueryIterator<LedgerDocument>(It.IsAny<QueryDefinition>(), null,
-            It.IsAny<QueryRequestOptions>())).Returns(iterator.Object);
+            It.IsAny<QueryRequestOptions>())).Returns(() =>
+        {
+            var iterator = new Mock<FeedIterator<LedgerDocument>>();
+            var pages = entries.Chunk(10).ToArray();
+            var index = 0;
+            iterator.SetupGet(i => i.HasMoreResults).Returns(() => index < pages.Length);
+            iterator.Setup(i => i.ReadNextAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            {
+                var items = pages[index++];
+                var feed = new Mock<FeedResponse<LedgerDocument>>();
+                feed.Setup(f => f.GetEnumerator()).Returns(() => ((IEnumerable<LedgerDocument>)items).GetEnumerator());
+                return feed.Object;
+            });
+            return iterator.Object;
+        });
     }
 
     private static ProfileDocument Profile(bool deleting = false) => new()

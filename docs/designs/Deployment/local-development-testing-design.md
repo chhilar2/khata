@@ -33,7 +33,7 @@ its Cosmos endpoint is not loopback; never silently fall back to Azure.
 
 1. **Local dependencies:** Add a Docker Compose profile for a Cosmos DB
    emulator and Azurite. A setup script waits for readiness, creates the
-   `khata` database and containers with the same partition keys and TTL as
+   `khata` database and container with the same partition key and TTL as
    `infra/main.bicep`, and reports actionable startup errors. Validate the
    emulator supports the transactional batches and ETag conditions used by
    financial writes before treating these tests as authoritative.

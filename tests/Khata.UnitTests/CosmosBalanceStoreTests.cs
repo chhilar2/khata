@@ -19,34 +19,41 @@ public class CosmosBalanceStoreTests
     private const string BalanceId = "11111111111111111111111111111111";
 
     [Fact]
-    public async Task LegacyProfileInitializationCreatesOneBalanceInOwnersPartition()
+    public async Task ProfileBalanceMustExistAndIsNeverCreatedOnRead()
     {
         var container = new Mock<Container>();
         var profile = Profile(balanceId: null);
         container.Setup(c => c.ReadItemAsync<ProfileDocument>(ProfileId, new PartitionKey("owner"),
                 It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Item(profile, "\"profile\""));
-        var batch = new Mock<TransactionalBatch>();
-        var response = BatchResponse(HttpStatusCode.OK, "\"balance\"");
-        container.Setup(c => c.CreateTransactionalBatch(new PartitionKey("owner"))).Returns(batch.Object);
-        batch.Setup(b => b.ReplaceItem(ProfileId, profile,
-                It.Is<TransactionalBatchItemRequestOptions>(o => o.IfMatchEtag == "\"profile\""))).Returns(batch.Object);
-        BalanceDocument? saved = null;
-        batch.Setup(b => b.CreateItem(It.IsAny<BalanceDocument>(), It.IsAny<TransactionalBatchItemRequestOptions>()))
-            .Callback<BalanceDocument, TransactionalBatchItemRequestOptions>((doc, _) => saved = doc)
-            .Returns(batch.Object);
-        batch.Setup(b => b.ExecuteAsync(It.IsAny<CancellationToken>())).ReturnsAsync(response.Object);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new CosmosBalanceStore(container.Object, TimeProvider.System).GetForProfileAsync("owner", ProfileId, default));
+        container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
+    }
 
-        var balance = await new CosmosBalanceStore(container.Object, TimeProvider.System).GetOrCreateForProfileAsync("owner", ProfileId, default);
-
-        Assert.NotNull(balance);
-        Assert.NotNull(saved);
-        Assert.Equal(saved.Id, profile.BalanceId);
-        Assert.Equal(ProfileId, saved.ProfileId);
-        Assert.Equal("owner", saved.OwnerId);
-        Assert.Null(balance.Currency);
-        Assert.Equal(0m, balance.Cash);
-        Assert.Equal("\"balance\"", balance.Version);
+    [Fact]
+    public async Task ProfileBalanceLookupRequiresTheRequestedProfile()
+    {
+        var container = new Mock<Container>();
+        var profile = Profile(BalanceId);
+        container.Setup(c => c.ReadItemAsync<ProfileDocument>(ProfileId, new PartitionKey("owner"),
+                It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Item(profile, "\"profile\""));
+        var balance = new BalanceDocument { Id = BalanceId, OwnerId = "owner", ProfileId = ProfileId };
+        container.Setup(c => c.ReadItemAsync<BalanceDocument>(BalanceId, new PartitionKey("owner"),
+                It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Item(balance, "\"balance\""));
+        var store = new CosmosBalanceStore(container.Object, TimeProvider.System);
+        Assert.Equal(BalanceId, (await store.GetForProfileAsync("owner", ProfileId, default))!.Id);
+        var otherId = "22222222222222222222222222222222";
+        container.Setup(c => c.ReadItemAsync<ProfileDocument>(otherId, new PartitionKey("owner"),
+                It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Item(new ProfileDocument
+            {
+                Id = otherId, OwnerId = "owner", Kind = "managed-profile", BalanceId = BalanceId
+            }, "\"other\""));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetForProfileAsync("owner", otherId, default));
+        container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
     }
 
     [Fact]
@@ -134,6 +141,10 @@ public class CosmosBalanceStoreTests
         Assert.Equal(LedgerWriteStatus.Created, result.Status);
         Assert.Equal(7.50m, result.Entry!.CashAfter);
         Assert.Equal(-250, entry!.AmountCents);
+        Assert.Equal(DateOnly.FromDateTime(entry.CreatedAt.UtcDateTime), entry.EffectiveOn);
+        Assert.Equal(entry.Id, entry.TransactionId);
+        Assert.Equal(0, entry.Sequence);
+        Assert.False(entry.Historical);
         Assert.Equal(entry.Id, receipt!.Entry.Id);
         Assert.Equal(ProfileId, receipt.ProfileId);
         Assert.Equal(750, balance.CashCents);
@@ -231,71 +242,6 @@ public class CosmosBalanceStoreTests
     private static readonly string Terms = Khata.Investments.FixedRateInvestmentType.Serialize(5m, Khata.Investments.CompoundingModel.Annually);
 
     [Fact]
-    public async Task RetiredHistoricalInvestmentReplaysExistingReceiptAndRejectsChangedPayload()
-    {
-        var balance = new BalanceDocument { Id = BalanceId, OwnerId = "owner", ProfileId = ProfileId, Currency = "USD", CashCents = 1000 };
-        var saved = Unfunded();
-        saved.State = "active";
-        saved.PrincipalCents = 25000;
-        saved.FundedOn = new DateOnly(2024, 1, 1);
-        saved.Origin = "historical";
-        saved.RecordedAt = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var container = TransitionContainer(balance, saved);
-        var receiptId = "investment-request-" + RequestId.ToString("N");
-        var startDate = saved.FundedOn.Value;
-        var snapshot = new Investment(saved.Id, BalanceId, "fixed-rate", InvestmentState.Active, 250m,
-            saved.FundedOn, null, null, Terms, "snapshot", saved.Origin, saved.RecordedAt);
-        var receipt = new MutationReceipt
-        {
-            Id = receiptId, OwnerId = "owner", ProfileId = ProfileId, BalanceId = BalanceId,
-            Fingerprint = AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new
-                { balanceId = BalanceId, type = "fixed-rate", terms = Terms, origin = "historical", principalCents = 25000L, startDate = saved.FundedOn })),
-            ResourceType = "investment", ResourceId = saved.Id, Outcome = System.Text.Json.JsonSerializer.Serialize(snapshot)
-        };
-        container.Setup(c => c.ReadItemAsync<MutationReceipt>(receiptId, new PartitionKey("owner"),
-            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>())).ReturnsAsync(Item(receipt, "\"receipt\""));
-        container.Setup(c => c.ReadItemAsync<InvestmentDocument>(saved.Id, new PartitionKey("owner"),
-            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>())).ReturnsAsync(Item(saved, "\"current\""));
-        var store = new CosmosBalanceStore(container.Object, TimeProvider.System);
-        var replay = await store.ReplayHistoricalInvestmentAsync("owner", BalanceId, RequestId, Terms, 250m, startDate, "\"old\"", default);
-        var conflict = await store.ReplayHistoricalInvestmentAsync("owner", BalanceId, RequestId, Terms, 251m, startDate, "\"old\"", default);
-        Assert.Equal(InvestmentWriteStatus.Replayed, replay.Status);
-        Assert.Equal(saved.Id, replay.Investment!.Id);
-        Assert.Equal("historical", replay.Investment.Origin);
-        Assert.Equal(InvestmentWriteStatus.Conflict, conflict.Status);
-        Assert.Equal(InvestmentWriteStatus.Conflict, (await store.CreateInvestmentAsync(
-            "owner", BalanceId, RequestId, "fixed-rate", Terms, "\"balance\"", default)).Status);
-        container.Verify(c => c.CreateTransactionalBatch(new PartitionKey("owner")), Times.Never);
-    }
-
-    [Fact]
-    public async Task RetiredHistoricalInvestmentDoesNotCreateNewRecords()
-    {
-        var container = new Mock<Container>(MockBehavior.Strict);
-        container.Setup(c => c.ReadItemAsync<MutationReceipt>("investment-request-" + RequestId.ToString("N"),
-                new PartitionKey("owner"), It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(Error(HttpStatusCode.NotFound));
-        var result = await new CosmosBalanceStore(container.Object, TimeProvider.System).ReplayHistoricalInvestmentAsync(
-            "owner", BalanceId, RequestId, Terms, 250m, new DateOnly(2024, 1, 1), "\"balance\"", default);
-        Assert.Equal(InvestmentWriteStatus.CreationDisabled, result.Status);
-        container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task HistoricalInvestmentRejectsInvalidPrincipalAndFutureStartWithoutWriting()
-    {
-        var container = new Mock<Container>(MockBehavior.Strict);
-        var store = new CosmosBalanceStore(container.Object, TimeProvider.System);
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
-        Assert.Equal(InvestmentWriteStatus.ValidationFailed, (await store.ReplayHistoricalInvestmentAsync(
-            "owner", BalanceId, RequestId, Terms, 0m, today, "\"v1\"", default)).Status);
-        Assert.Equal(InvestmentWriteStatus.ValidationFailed, (await store.ReplayHistoricalInvestmentAsync(
-            "owner", BalanceId, RequestId, Terms, 1.001m, today, "\"v1\"", default)).Status);
-        Assert.Equal(InvestmentWriteStatus.ValidationFailed, (await store.ReplayHistoricalInvestmentAsync(
-            "owner", BalanceId, RequestId, Terms, 1m, today.AddDays(1), "\"v1\"", default)).Status);
-    }
-
-    [Fact]
     public async Task TransitionFundsInvestmentWithLedgerEntryAndFullOutcomeReceiptInOneBatch()
     {
         var balance = new BalanceDocument { Id = BalanceId, OwnerId = "owner", ProfileId = ProfileId, Currency = "USD", CashCents = 10_000 };
@@ -325,6 +271,10 @@ public class CosmosBalanceStoreTests
         Assert.Equal(InvestmentState.Active, result.Destination!.State);
         Assert.Equal(-2500, entry!.AmountCents);
         Assert.Equal(InvestmentId, entry.SourceId);
+        Assert.Equal(DateOnly.FromDateTime(entry.CreatedAt.UtcDateTime), entry.EffectiveOn);
+        Assert.Equal(entry.Id, entry.TransactionId);
+        Assert.Equal(0, entry.Sequence);
+        Assert.False(entry.Historical);
         Assert.Equal(1, balance.ReceiptCount);
         Assert.Contains("\"Cash\":75", receipt!.Outcome);
     }

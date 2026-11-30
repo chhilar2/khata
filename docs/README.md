@@ -87,8 +87,10 @@ cp src/Khata.Api/local.settings.emulator.example.json src/Khata.Api/local.settin
 
 The copy command replaces existing local settings; back them up first if needed.
 If you already use the emulator configuration, set
-`FinancialFeatures__Enabled` to `true` in your existing local settings and
-restart the API instead of copying the example again.
+`Cosmos__Container` to `khata-data` in your existing local settings. Set
+`FinancialFeatures__Enabled` to `true` only for local financial tests, then
+restart the API. The new container starts empty; old authentication and
+managed-profile data is not migrated.
 
 In separate terminals, start the API and frontend:
 
@@ -191,8 +193,10 @@ are not verified. Country and currency accept supported ISO two- and
 three-letter codes, respectively. Existing users need to sign in again to
 initialize a missing profile. Profile details are stored in the same Cosmos
 container as authentication records.
-Managed profiles use a separate `managed-profiles` container, partitioned by
-account-holder ID. The creator can add, edit, and permanently delete profiles;
+Authentication, accounts, managed profiles and financial records use the
+`khata-data` container, partitioned by `/ownerId`. Account, managed-profile
+and financial records use the account-holder ID; login flows, sessions and
+identity mappings use their lookup IDs as partition keys. The creator can add, edit, and permanently delete profiles;
 sharing is not supported. Profile creation retains a retry receipt for up to
 24 hours, unless the profile is deleted first.
 The portal is intended for parents, but sign-in permits any Google account
@@ -241,10 +245,15 @@ az deployment group create --resource-group '<dev-resource-group>' \
 ```
 
 For an existing environment, deploy the updated template before deploying the
-managed-profiles application. It creates the `managed-profiles` Cosmos
-container and grants scoped data-plane roles to the runtime and configured
-developer identity; wait for role propagation before testing or debugging.
-The new container and role assignments have not yet been verified in Azure.
+application. It creates the empty `khata-data` container and grants scoped
+data-plane roles to the runtime and configured developer identity; wait for
+role propagation. Set local `Cosmos__Container` to `khata-data` as well.
+Existing data, accounts, sessions and pending retries are not migrated.
+Incremental deployment does not delete the old containers or their role
+assignments; inspect and remove them separately only when it is safe to do so.
+Selected store workflows have passed against the new development container
+using a developer identity; runtime role assignments and deployed workflows
+have not yet been verified. See [live Cosmos store checks](./end-to-end-tests.md#live-cosmos-store-checks).
 
 Replace the quoted placeholders with your values.
 Obtain the user object ID with `az ad signed-in-user show --query id -o tsv`.

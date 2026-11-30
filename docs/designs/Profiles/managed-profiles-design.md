@@ -50,13 +50,14 @@ origin and CSRF protections to all writes. Represent date of birth as
 
 ## Data and integration
 
-Create a separate Cosmos `managed-profiles` container partitioned by `/ownerId`.
+Use the shared Cosmos `khata-data` container partitioned by `/ownerId`.
 Store one document per managed profile: `id` (profile ID), `ownerId` (session
 user ID), `kind`, `displayName`, optional `dateOfBirth`, `createdAt`, and
 `updatedAt`.
 Do not expire profiles. List queries are scoped to the owner's partition;
 individual reads use `profileId` and that same partition key. Use ETags for
-updates and deletes. The existing authentication container remains unchanged.
+updates and deletes. Authentication records share the container but use their
+lookup IDs as partition keys.
 Provision the container and scoped runtime/developer data-plane permissions
 in Bicep; local debugging uses the same development resources.
 

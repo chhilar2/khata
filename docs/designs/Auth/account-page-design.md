@@ -28,18 +28,17 @@ but not name or email. See the [login design](./user-login-design.md) and
 
 ## Data and components
 
-Keep the existing identity mapping and session model in the `authentication`
-container and add a separate profile document in the same container. The
-container retains its existing `/id` partition-key path. Set both the
-profile's `id` and `partitionKey` property to `profile-{userId}`; the latter
-is descriptive and is not the Cosmos partition-key path. A profile is read
-directly using that value for both the document ID and partition key. The
+Keep identity mappings, sessions and account profiles in the shared
+`khata-data` container, partitioned by `/ownerId`. Set the account profile's
+`id` to `profile-{userId}` and its `ownerId` to the user ID. Authentication
+lookup records use their document ID as `ownerId`, allowing direct lookup
+before the user ID is known. The
 illustrative logical shape is:
 
 ```json
 {
   "id": "profile-{userId}",
-  "partitionKey": "profile-{userId}",
+  "ownerId": "{userId}",
   "kind": "profile",
   "userId": "{userId}",
   "displayName": null,
@@ -77,7 +76,7 @@ be used for authentication or represented as verified.
 - **React:** add portal navigation and a responsive account form with
   loading, empty, validation, conflict, and error states.
 
-Identity and profile documents have different `/id` partition-key values, so
+Identity and profile documents have different partition-key values, so
 their writes are not atomic together. Make profile creation idempotent by
 user ID and ensure it succeeds before issuing a session. On a retry or existing user's
 next sign-in, create any missing profile using available verified claims;
@@ -88,7 +87,7 @@ success-shaped empty profile. Do not invent historical sign-up timestamps.
 
 ## Security and verification
 
-Use the existing container and its runtime and developer Cosmos data-plane
+Use the shared container and its runtime and developer Cosmos data-plane
 permissions. Keep tokens, cookies, raw Google subject, and unnecessary
 personal data out of responses and logs. Return account data with
 `Cache-Control: no-store`; never trust a user ID supplied by the browser.

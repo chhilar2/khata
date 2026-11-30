@@ -1,7 +1,7 @@
 # Investment creation and growth experience
 
 Proposal; partially implemented. Standalone historical investment creation is
-retired in favor of the planned historical gig-to-investment journey described
+removed in favor of the historical gig-to-investment journey described
 in [progress](./progress.md). Builds on the
 [profile finance design](./profile-investments-and-gigs-design.md),
 [investment module](./investment-module-design.md), and
@@ -74,12 +74,14 @@ Historical recording uses the separately gated, owner-authorized and
 idempotent journey operation to atomically create the gig, payout, investment,
 funding entries and receipt. The entire payout is invested on the same
 effective date. A whole-journey undo removes those records from normal views
-and retains an audit snapshot. Standalone historical investment creation is
-retired; matching previously committed requests can still replay. See the
+and retains an audit snapshot. The standalone historical investment endpoint
+and its replay path have been removed. See the
 [balance and gig design](./profile-investments-and-gigs-design.md) for routes
 and rollout constraints. The gated journey UI provides a one-page form, live
-preview, confirmation and whole-journey removal. Chronological ledger reads
-remain unfinished.
+preview, confirmation and whole-journey removal. The profile ledger shows
+effective dates and reconstructed cash balances, and restarts pagination when
+history changes. The breaking ledger contract and unverified Cosmos
+concurrency and scalability constraints are described in the related design.
 
 Both writes use the existing owner/session, origin, CSRF, ETag and separate
 idempotency keys. Preserve each pending operation's key and exact request for

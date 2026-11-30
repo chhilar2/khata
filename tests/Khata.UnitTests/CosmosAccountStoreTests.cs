@@ -22,7 +22,7 @@ public class CosmosAccountStoreTests
             .Callback<Document, PartitionKey?, ItemRequestOptions, CancellationToken>((doc, key, _, _) =>
             {
                 saved = doc;
-                Assert.Equal(new PartitionKey("profile-user"), key);
+                Assert.Equal(new PartitionKey("user"), key);
             })
             .ReturnsAsync(Mock.Of<ItemResponse<Document>>());
 
@@ -30,7 +30,7 @@ public class CosmosAccountStoreTests
 
         Assert.NotNull(saved);
         Assert.Equal("profile-user", saved.Id);
-        Assert.Equal(saved.Id, saved.PartitionKey);
+        Assert.Equal("user", saved.OwnerId);
         Assert.Equal("Google name", saved.DisplayName);
         Assert.Equal("new@example.com", saved.Email);
         Assert.Equal("google", saved.Provider);
@@ -45,7 +45,7 @@ public class CosmosAccountStoreTests
             .ThrowsAsync(Error(HttpStatusCode.Conflict));
         var before = Profile("Old name", "old@example.com");
         var after = Profile("Edited name", "old@example.com");
-        container.SetupSequence(c => c.ReadItemAsync<Document>("profile-user", new PartitionKey("profile-user"),
+        container.SetupSequence(c => c.ReadItemAsync<Document>("profile-user", new PartitionKey("user"),
                 It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Response(before, "\"v1\"")).ReturnsAsync(Response(after, "\"v2\""));
         var replacements = new List<(string? Name, string? Email, string Version)>();
@@ -53,7 +53,7 @@ public class CosmosAccountStoreTests
                 It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
             .Callback<Document, string, PartitionKey?, ItemRequestOptions, CancellationToken>((doc, _, key, options, _) =>
             {
-                Assert.Equal(new PartitionKey("profile-user"), key);
+                Assert.Equal(new PartitionKey("user"), key);
                 replacements.Add((doc.DisplayName, doc.Email, options.IfMatchEtag));
             })
             .Returns(() => replacements.Count == 1
@@ -72,7 +72,7 @@ public class CosmosAccountStoreTests
         var container = new Mock<Container>();
         var document = Profile("Parent", "google@example.com");
         document.ContactEmail = "old@example.com";
-        container.Setup(c => c.ReadItemAsync<Document>("profile-user", new PartitionKey("profile-user"),
+        container.Setup(c => c.ReadItemAsync<Document>("profile-user", new PartitionKey("user"),
                 It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Response(document, "\"latest\""));
         container.Setup(c => c.ReplaceItemAsync(It.IsAny<Document>(), "profile-user", It.IsAny<PartitionKey?>(),
@@ -93,7 +93,7 @@ public class CosmosAccountStoreTests
 
     private static Document Profile(string name, string email) => new()
     {
-        Id = "profile-user", PartitionKey = "profile-user", Kind = "profile", UserId = "user",
+        Id = "profile-user", OwnerId = "user", Kind = "profile", UserId = "user",
         Provider = "google", DisplayName = name, Email = email,
         CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
     };

@@ -44,6 +44,30 @@ The [development deployment workflow](../.github/workflows/deploy-development.ym
 runs this standard subset after deployment. It does not enable local sign-in
 or execute local-only write scenarios.
 
+### Live Cosmos store checks
+
+The opt-in live tests exercise the Cosmos stores directly, not the HTTP host
+or browser. Use only a development container, with Azure CLI signed in to an
+identity granted Cosmos data-plane access. They create synthetic records in
+unique partitions and remove those records afterward; interrupted runs may
+leave synthetic records behind. Writes consume throughput and may incur costs.
+They must not be run against production.
+
+```bash
+export KHATA_LIVE_COSMOS_TESTS=true
+export KHATA_LIVE_COSMOS_ENDPOINT='<development Cosmos endpoint>'
+export KHATA_LIVE_COSMOS_DATABASE=khata
+export KHATA_LIVE_COSMOS_CONTAINER=khata-data
+dotnet test tests/Khata.UnitTests/Khata.UnitTests.csproj \
+  --filter 'FullyQualifiedName~LiveCosmosJourneyTests'
+```
+
+These checks cover authentication and account persistence, owner isolation,
+journey creation and replay, concurrent creation, chronological pagination,
+undo and audit, and a profile-deletion race. They do not verify deployed API
+routing, browser workflows, TTL expiry, every race, or server-backed recovery.
+Without the explicit opt-in, these tests are skipped.
+
 ## Notes
 
 - `dotnet test Khata.sln` also runs the end-to-end project and requires a

@@ -9,7 +9,7 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
     internal sealed class Document
     {
         public required string Id { get; set; }
-        public required string PartitionKey { get; set; }
+        public required string OwnerId { get; set; }
         public required string Kind { get; set; }
         public required string UserId { get; set; }
         public required string Provider { get; set; }
@@ -29,13 +29,13 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
         var now = clock.GetUtcNow();
         var document = new Document
         {
-            Id = key, PartitionKey = key, Kind = "profile", UserId = userId,
+            Id = key, OwnerId = userId, Kind = "profile", UserId = userId,
             Provider = identity.Identity.Provider, Email = identity.Email, DisplayName = identity.DisplayName,
             CreatedAt = now, UpdatedAt = now
         };
         try
         {
-            await container.CreateItemAsync(document, new PartitionKey(key), cancellationToken: cancellationToken);
+            await container.CreateItemAsync(document, new PartitionKey(userId), cancellationToken: cancellationToken);
             return;
         }
         catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
@@ -44,7 +44,7 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
 
         for (var attempt = 0; attempt < 5; attempt++)
         {
-            var response = await container.ReadItemAsync<Document>(key, new PartitionKey(key), cancellationToken: cancellationToken);
+            var response = await container.ReadItemAsync<Document>(key, new PartitionKey(userId), cancellationToken: cancellationToken);
             Validate(response.Resource, userId);
             if (response.Resource.Provider == identity.Identity.Provider && response.Resource.Email == identity.Email)
                 return;
@@ -53,7 +53,7 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
             response.Resource.UpdatedAt = clock.GetUtcNow();
             try
             {
-                await container.ReplaceItemAsync(response.Resource, key, new PartitionKey(key),
+                await container.ReplaceItemAsync(response.Resource, key, new PartitionKey(userId),
                     new ItemRequestOptions { IfMatchEtag = response.ETag }, cancellationToken);
                 return;
             }
@@ -68,7 +68,7 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
         var key = Key(userId);
         try
         {
-            var response = await container.ReadItemAsync<Document>(key, new PartitionKey(key), cancellationToken: cancellationToken);
+            var response = await container.ReadItemAsync<Document>(key, new PartitionKey(userId), cancellationToken: cancellationToken);
             Validate(response.Resource, userId);
             var doc = response.Resource;
             return new VersionedAccount(new AccountProfile(doc.UserId, doc.Provider, doc.Email,
@@ -86,7 +86,7 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
         var key = Key(userId);
         try
         {
-            var response = await container.ReadItemAsync<Document>(key, new PartitionKey(key), cancellationToken: cancellationToken);
+            var response = await container.ReadItemAsync<Document>(key, new PartitionKey(userId), cancellationToken: cancellationToken);
             var doc = response.Resource;
             Validate(doc, userId);
             doc.DisplayName = fields.DisplayName;
@@ -95,7 +95,7 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
             doc.Country = fields.Country;
             doc.Currency = fields.Currency;
             doc.UpdatedAt = clock.GetUtcNow();
-            await container.ReplaceItemAsync(doc, key, new PartitionKey(key),
+            await container.ReplaceItemAsync(doc, key, new PartitionKey(userId),
                 new ItemRequestOptions { IfMatchEtag = version }, cancellationToken);
             return AccountUpdateResult.Updated;
         }
@@ -114,7 +114,7 @@ public sealed class CosmosAccountStore(Container container, TimeProvider clock) 
     private static void Validate(Document doc, string userId)
     {
         var key = Key(userId);
-        if (doc.Kind != "profile" || doc.Id != key || doc.PartitionKey != key ||
+        if (doc.Kind != "profile" || doc.Id != key || doc.OwnerId != userId ||
             doc.UserId != userId || string.IsNullOrWhiteSpace(doc.Provider))
             throw new InvalidOperationException("The stored account profile is invalid.");
     }

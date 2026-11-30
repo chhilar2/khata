@@ -5,11 +5,16 @@ public enum BalanceUpdateStatus { Updated, Missing, Conflict }
 public sealed record BalanceUpdateResult(BalanceUpdateStatus Status, Balance? Balance = null);
 public sealed record LedgerEntry(string Id, string BalanceId, string Kind, decimal Amount,
     decimal CashAfter, DateTimeOffset CreatedAt);
-public sealed record LedgerPage(IReadOnlyList<LedgerEntry> Items, string? ContinuationToken);
+public sealed record CashHistoryEntry(string Id, string BalanceId, string Operation, decimal Amount,
+    decimal CashAfter, DateOnly EffectiveOn, DateTimeOffset RecordedAt, string TransactionId, int Sequence, bool Historical);
+public sealed record LedgerPage(IReadOnlyList<CashHistoryEntry> Items, string? ContinuationToken);
 public enum LedgerWriteStatus { Created, Replayed, Conflict, Missing, InsufficientFunds, LimitExceeded, ReceiptLimitReached }
 public sealed record LedgerWriteResult(LedgerWriteStatus Status, LedgerEntry? Entry = null);
 public sealed class InvalidBalanceContinuationException(Exception innerException)
     : Exception("Invalid continuation token.", innerException);
+public sealed class CashHistoryChangedException() : Exception("Cash history changed; restart pagination.");
+public sealed class InvalidCashHistoryException(Exception? innerException = null)
+    : Exception("Cash history cannot be reconstructed.", innerException);
 
 public sealed record Investment(
     string Id, string BalanceId, string Type, InvestmentState State, decimal Principal,
@@ -18,7 +23,7 @@ public sealed record Investment(
 
 public sealed record InvestmentPage(IReadOnlyList<Investment> Items, string? ContinuationToken);
 
-public enum InvestmentWriteStatus { Created, Replayed, Missing, Conflict, ValidationFailed, MarketLinkedUnavailable, ReceiptLimitReached, CreationDisabled }
+public enum InvestmentWriteStatus { Created, Replayed, Missing, Conflict, ValidationFailed, MarketLinkedUnavailable, ReceiptLimitReached }
 public sealed record InvestmentWriteResult(InvestmentWriteStatus Status, Investment? Investment = null);
 
 public sealed record Gig(
@@ -45,20 +50,18 @@ public sealed record TransitionResult(TransitionStatus Status, decimal Cash, str
 
 public interface IBalanceStore
 {
-    Task<Balance?> GetOrCreateForProfileAsync(string ownerId, string profileId, CancellationToken cancellationToken);
+    Task<Balance?> GetForProfileAsync(string ownerId, string profileId, CancellationToken cancellationToken);
     Task<Balance?> GetAsync(string ownerId, string balanceId, CancellationToken cancellationToken);
     Task<BalanceUpdateResult> SetCurrencyAsync(string ownerId, string balanceId, string currency,
         string version, CancellationToken cancellationToken);
     Task<LedgerPage?> ListLedgerAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
-    Task<LedgerEntry?> GetLedgerEntryAsync(string ownerId, string balanceId, string entryId, CancellationToken cancellationToken);
+    Task<CashHistoryEntry?> GetLedgerEntryAsync(string ownerId, string balanceId, string entryId, CancellationToken cancellationToken);
     Task<LedgerWriteResult> AdjustCashAsync(string ownerId, string balanceId, Guid requestId, string operation,
         decimal amount, string version, CancellationToken cancellationToken);
     Task<InvestmentPage?> ListInvestmentsAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
     Task<Investment?> GetInvestmentAsync(string ownerId, string balanceId, string investmentId, CancellationToken cancellationToken);
     Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
         string type, string terms, string version, CancellationToken cancellationToken);
-    Task<InvestmentWriteResult> ReplayHistoricalInvestmentAsync(string ownerId, string balanceId, Guid requestId,
-        string terms, decimal principal, DateOnly startDate, string version, CancellationToken cancellationToken);
     Task<HistoricalJourneyWriteResult> RecordHistoricalJourneyAsync(string ownerId, string balanceId, Guid requestId,
         string name, string? description, DateOnly gigStartDate, DateOnly effectiveDate, decimal payout, string terms,
         string version, CancellationToken cancellationToken);

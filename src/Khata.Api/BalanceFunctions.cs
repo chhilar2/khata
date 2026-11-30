@@ -23,7 +23,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         var session = await Session(request, cancellationToken);
         if (session is null) return Response(request, HttpStatusCode.Unauthorized);
         if (!IsId(profileId)) return Response(request, HttpStatusCode.NotFound);
-        var balance = await balances.GetOrCreateForProfileAsync(session.UserId, profileId, cancellationToken);
+        var balance = await balances.GetForProfileAsync(session.UserId, profileId, cancellationToken);
         return balance is null ? Response(request, HttpStatusCode.NotFound)
             : await JsonResponse(request, HttpStatusCode.OK, Format(balance), cancellationToken);
     }
@@ -116,12 +116,25 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         {
             var page = await balances.ListLedgerAsync(session.UserId, balanceId, values?.FirstOrDefault(), cancellationToken);
             return page is null ? Response(request, HttpStatusCode.NotFound)
-                : await JsonResponse(request, HttpStatusCode.OK,
-                    new { items = page.Items.Select(FormatEntry).ToArray(), continuationToken = page.ContinuationToken }, cancellationToken);
+                : await JsonResponse(request, HttpStatusCode.OK, new
+                {
+                    items = page.Items.Select(FormatHistoryEntry).ToArray(),
+                    continuationToken = page.ContinuationToken
+                }, cancellationToken);
         }
         catch (InvalidBalanceContinuationException)
         {
             return Response(request, HttpStatusCode.BadRequest);
+        }
+        catch (CashHistoryChangedException)
+        {
+            return await JsonResponse(request, HttpStatusCode.Conflict,
+                new { code = "history-changed", error = "Cash history changed. Reload activity from the beginning." }, cancellationToken);
+        }
+        catch (InvalidCashHistoryException)
+        {
+            return await JsonResponse(request, HttpStatusCode.Conflict,
+                new { code = "history-invalid", error = "Cash history cannot be reconstructed." }, cancellationToken);
         }
     }
 
@@ -133,9 +146,22 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         var session = await Session(request, cancellationToken);
         if (session is null) return Response(request, HttpStatusCode.Unauthorized);
         if (!IsId(balanceId) || !IsId(entryId)) return Response(request, HttpStatusCode.NotFound);
-        var entry = await balances.GetLedgerEntryAsync(session.UserId, balanceId, entryId, cancellationToken);
-        return entry is null ? Response(request, HttpStatusCode.NotFound)
-            : await JsonResponse(request, HttpStatusCode.OK, FormatEntry(entry), cancellationToken);
+        try
+        {
+            var entry = await balances.GetLedgerEntryAsync(session.UserId, balanceId, entryId, cancellationToken);
+            return entry is null ? Response(request, HttpStatusCode.NotFound)
+                : await JsonResponse(request, HttpStatusCode.OK, FormatHistoryEntry(entry), cancellationToken);
+        }
+        catch (CashHistoryChangedException)
+        {
+            return await JsonResponse(request, HttpStatusCode.Conflict,
+                new { code = "history-changed", error = "Cash history changed. Reload activity from the beginning." }, cancellationToken);
+        }
+        catch (InvalidCashHistoryException)
+        {
+            return await JsonResponse(request, HttpStatusCode.Conflict,
+                new { code = "history-invalid", error = "Cash history cannot be reconstructed." }, cancellationToken);
+        }
     }
 
     [Function("AdjustBalanceCash")]
@@ -257,44 +283,6 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
                     new { error = "Investment details are invalid or unavailable." }, cancellationToken);
             var result = await balances.CreateInvestmentAsync(session.UserId, balanceId, requestId,
                 investmentType.Id, terms, version, cancellationToken);
-            return await InvestmentResponse(request, balanceId, result, cancellationToken);
-        }
-        catch (JsonException)
-        {
-            return Response(request, HttpStatusCode.BadRequest);
-        }
-    }
-
-    [Function("RecordHistoricalInvestment")]
-    public async Task<HttpResponseData> RecordHistoricalInvestment(
-        [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "balances/{balanceId}/investments/historical")] HttpRequestData request,
-        string balanceId, CancellationToken cancellationToken)
-    {
-        var session = await Session(request, cancellationToken);
-        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
-        if (!AuthorizedWrite(request) || !FinancialWritesEnabled()) return Response(request, HttpStatusCode.Forbidden);
-        var version = Version(request);
-        if (version is null || !Guid.TryParseExact(AuthenticationFunctions.Header(request, "Idempotency-Key"), "D", out var requestId))
-            return Response(request, HttpStatusCode.BadRequest);
-        try
-        {
-            using var json = JsonDocument.Parse(await ReadJson(request, cancellationToken));
-            var root = json.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("principal", out var principalElement) ||
-                !TryAmount(principalElement, out var principal) || !FinancialAmounts.TryCents(principal, out _) ||
-                !root.TryGetProperty("startDate", out var dateElement) || dateElement.ValueKind != JsonValueKind.String ||
-                !DateOnly.TryParseExact(dateElement.GetString(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var startDate) ||
-                startDate > DateOnly.FromDateTime(timeProvider.GetUtcNow().UtcDateTime) ||
-                !root.TryGetProperty("annualRatePercent", out _) || !root.TryGetProperty("compounding", out _))
-                return await JsonResponse(request, HttpStatusCode.BadRequest,
-                    new { error = "Enter a valid principal, start date, rate and compounding." }, cancellationToken);
-            var terms = investmentTypes.Find("fixed-rate")?.NormalizeRequest(root);
-            if (terms is null)
-                return await JsonResponse(request, HttpStatusCode.BadRequest,
-                    new { error = "Investment details are invalid or unavailable." }, cancellationToken);
-            var result = await balances.ReplayHistoricalInvestmentAsync(session.UserId, balanceId, requestId,
-                terms, principal, startDate, version, cancellationToken);
             return await InvestmentResponse(request, balanceId, result, cancellationToken);
         }
         catch (JsonException)
@@ -431,8 +419,6 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             InvestmentWriteStatus.Missing => Response(request, HttpStatusCode.NotFound),
             InvestmentWriteStatus.Conflict => Response(request, HttpStatusCode.Conflict),
             InvestmentWriteStatus.ReceiptLimitReached => await JsonResponse(request, HttpStatusCode.Conflict, new { error = "The profile has reached its financial receipt limit." }, cancellationToken),
-            InvestmentWriteStatus.CreationDisabled => await JsonResponse(request, HttpStatusCode.Gone,
-                new { error = "Standalone historical investment recording is no longer available. If this request was submitted previously, check investments and retry the same request before creating another record." }, cancellationToken),
             InvestmentWriteStatus.ValidationFailed or InvestmentWriteStatus.MarketLinkedUnavailable =>
                 await JsonResponse(request, HttpStatusCode.BadRequest,
                     new { error = "Investment details are invalid or unavailable." }, cancellationToken),
@@ -745,7 +731,15 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
     private static object FormatEntry(LedgerEntry entry) => new
     {
         id = entry.Id, balanceId = entry.BalanceId, operation = entry.Kind,
-        amount = Amount(entry.Amount), cashAfter = Amount(entry.CashAfter), createdAt = entry.CreatedAt
+        amount = Amount(entry.Amount), cashAfterAtRecording = Amount(entry.CashAfter), recordedAt = entry.CreatedAt
+    };
+
+    private static object FormatHistoryEntry(CashHistoryEntry entry) => new
+    {
+        id = entry.Id, balanceId = entry.BalanceId, operation = entry.Operation,
+        amount = Amount(entry.Amount), cashAfter = Amount(entry.CashAfter),
+        effectiveOn = entry.EffectiveOn.ToString("yyyy-MM-dd"), recordedAt = entry.RecordedAt,
+        transactionId = entry.TransactionId, sequence = entry.Sequence, historical = entry.Historical
     };
 
     private static HttpResponseData Response(HttpRequestData request, HttpStatusCode status)

@@ -30,6 +30,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         public string? TransactionId { get; set; }
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public int? Sequence { get; set; }
+        public bool Historical { get; set; }
     }
 
     internal sealed class FinancialReceipt
@@ -141,42 +142,20 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
     private static T? Restore<T>(MutationReceipt receipt) =>
         string.IsNullOrEmpty(receipt.Outcome) ? default : System.Text.Json.JsonSerializer.Deserialize<T>(receipt.Outcome);
 
-    public async Task<Balance?> GetOrCreateForProfileAsync(string ownerId, string profileId, CancellationToken cancellationToken)
+    public async Task<Balance?> GetForProfileAsync(string ownerId, string profileId, CancellationToken cancellationToken)
     {
-        var partition = new PartitionKey(ownerId);
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var profileResponse = await ReadProfile(ownerId, profileId, cancellationToken);
-            if (profileResponse is null || profileResponse.Resource.Deleting)
-                return null;
-            var profile = profileResponse.Resource;
-            if (profile.BalanceId is not null)
-            {
-                var existing = await GetAsync(ownerId, profile.BalanceId, cancellationToken);
-                if (existing is not null)
-                    return existing;
-                var latest = await ReadProfile(ownerId, profileId, cancellationToken);
-                if (latest is null || latest.Resource.Deleting)
-                    return null;
-                throw new InvalidOperationException("The profile balance is missing.");
-            }
-
-            var balance = new BalanceDocument
-            {
-                Id = Guid.NewGuid().ToString("N"), OwnerId = ownerId, ProfileId = profileId
-            };
-            profile.BalanceId = balance.Id;
-            profile.ETag = null;
-            using var batch = await container.CreateTransactionalBatch(partition)
-                .ReplaceItem(profileId, profile, new TransactionalBatchItemRequestOptions { IfMatchEtag = profileResponse.ETag })
-                .CreateItem(balance).ExecuteAsync(cancellationToken);
-            if (batch.IsSuccessStatusCode)
-                return ToBalance(balance, batch[1].ETag);
-            if (batch.StatusCode == HttpStatusCode.PreconditionFailed)
-                continue;
-            throw new InvalidOperationException($"Balance initialization failed with Cosmos status {(int)batch.StatusCode}.");
-        }
-        throw new InvalidOperationException("Balance initialization could not be completed due to concurrent updates.");
+        var profile = await ReadProfile(ownerId, profileId, cancellationToken);
+        if (profile is null || profile.Resource.Deleting)
+            return null;
+        if (string.IsNullOrEmpty(profile.Resource.BalanceId))
+            throw new InvalidOperationException("The profile balance is missing.");
+        var balance = await GetAsync(ownerId, profile.Resource.BalanceId, cancellationToken);
+        if (balance is not null && balance.ProfileId == profileId)
+            return balance;
+        var latest = await ReadProfile(ownerId, profileId, cancellationToken);
+        if (latest is null || latest.Resource.Deleting)
+            return null;
+        throw new InvalidOperationException("The profile balance is missing.");
     }
 
     public async Task<Balance?> GetAsync(string ownerId, string balanceId, CancellationToken cancellationToken)
@@ -218,46 +197,115 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         throw new InvalidOperationException($"Balance update failed with Cosmos status {(int)batch.StatusCode}.");
     }
 
-    public async Task<LedgerPage?> ListLedgerAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken)
+    private sealed record CashHistoryCursor(string OwnerHash, string BalanceId, string Version, string HistoryHash, int Offset);
+    private const int CashHistoryPageSize = 25;
+
+    public async Task<LedgerPage?> ListLedgerAsync(string ownerId, string balanceId, string? continuationToken,
+        CancellationToken cancellationToken)
     {
-        if (await GetAsync(ownerId, balanceId, cancellationToken) is null)
+        var balance = await GetAsync(ownerId, balanceId, cancellationToken);
+        if (balance is null)
             return null;
-        var query = new QueryDefinition("SELECT * FROM c WHERE c.kind = @kind AND c.balanceId = @balanceId ORDER BY c.createdAt DESC")
-            .WithParameter("@kind", "balance-ledger").WithParameter("@balanceId", balanceId);
+        var ownerHash = AuthenticationService.Hash(ownerId);
+        var cursor = continuationToken is null ? null : DecodeCashHistoryCursor(continuationToken);
+        if (cursor is not null && (cursor.OwnerHash != ownerHash || cursor.BalanceId != balanceId))
+            throw new InvalidBalanceContinuationException(new FormatException("The continuation token belongs to another balance."));
+        if (cursor is not null && cursor.Version != balance.Version)
+            throw new CashHistoryChangedException();
+
+        var entries = await ReconstructLedger(ownerId, balance, cancellationToken);
+        if (entries is null)
+            return null;
+        var historyHash = AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(entries));
+        if (cursor is not null && cursor.HistoryHash != historyHash)
+            throw new CashHistoryChangedException();
+        var offset = cursor?.Offset ?? 0;
+        if (offset > entries.Length || (cursor is not null && offset == entries.Length))
+            throw new InvalidBalanceContinuationException(new FormatException("The continuation offset is invalid."));
+        var page = entries.Skip(offset).Take(CashHistoryPageSize).ToArray();
+        var next = offset + page.Length;
+        return new LedgerPage(page, next < entries.Length
+            ? EncodeCashHistoryCursor(new CashHistoryCursor(ownerHash, balanceId, balance.Version, historyHash, next))
+            : null);
+    }
+
+    private async Task<CashHistoryEntry[]?> ReconstructLedger(string ownerId, Balance balance, CancellationToken cancellationToken)
+    {
+        List<LedgerDocument> documents;
+        IReadOnlyList<CashHistoryPoint> points;
         try
         {
-            using var iterator = container.GetItemQueryIterator<LedgerDocument>(query, continuationToken,
-                new QueryRequestOptions { PartitionKey = new PartitionKey(ownerId), MaxItemCount = 25 });
-            var page = await iterator.ReadNextAsync(cancellationToken);
-            return new LedgerPage(page.Select(entry =>
-            {
-                if (entry.OwnerId != ownerId || entry.BalanceId != balanceId || entry.Kind != "balance-ledger")
-                    throw new InvalidOperationException("The stored ledger entry is invalid.");
-                return ToEntry(entry);
-            }).ToArray(), page.ContinuationToken);
+            documents = await ReadCashHistory(ownerId, balance.ProfileId, balance.Id, cancellationToken);
+            points = CashHistory.Reconstruct(documents.Select(ToCashHistoryEvent), allowNegative: true);
         }
-        catch (CosmosException ex) when (continuationToken is not null && ex.StatusCode == HttpStatusCode.BadRequest)
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidCashHistoryException(ex);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidCashHistoryException(ex);
+        }
+        catch (OverflowException ex)
+        {
+            throw new InvalidCashHistoryException(ex);
+        }
+
+        var current = await GetAsync(ownerId, balance.Id, cancellationToken);
+        if (current is null)
+            return null;
+        if (current.Version != balance.Version)
+            throw new CashHistoryChangedException();
+        if ((points.Count == 0 ? 0m : points[^1].CashAfterCents / 100m) != current.Cash)
+            throw new InvalidCashHistoryException();
+
+        var byId = documents.ToDictionary(entry => entry.Id, StringComparer.Ordinal);
+        return points.Select(point =>
+        {
+            var source = byId[point.Event.Id];
+            return new CashHistoryEntry(source.Id, balance.Id, source.Operation, source.AmountCents / 100m,
+                point.CashAfterCents / 100m, point.Event.EffectiveDate, source.CreatedAt,
+                point.Event.TransactionId, point.Event.Sequence, source.Historical);
+        }).Reverse().ToArray();
+    }
+
+    private static string EncodeCashHistoryCursor(CashHistoryCursor cursor) =>
+        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(cursor)))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static CashHistoryCursor DecodeCashHistoryCursor(string token)
+    {
+        try
+        {
+            if (token.Length is 0 or > 8192 || token.Length % 4 == 1 ||
+                token.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
+                throw new FormatException("The continuation token is invalid.");
+            var encoded = token.Replace('-', '+').Replace('_', '/');
+            encoded = encoded.PadRight(encoded.Length + (4 - encoded.Length % 4) % 4, '=');
+            var cursor = System.Text.Json.JsonSerializer.Deserialize<CashHistoryCursor>(Convert.FromBase64String(encoded));
+            if (cursor is null || string.IsNullOrEmpty(cursor.OwnerHash) || string.IsNullOrEmpty(cursor.BalanceId) ||
+                string.IsNullOrEmpty(cursor.Version) || string.IsNullOrEmpty(cursor.HistoryHash) || cursor.Offset <= 0 ||
+                cursor.Offset % CashHistoryPageSize != 0)
+                throw new FormatException("The continuation token is invalid.");
+            return cursor;
+        }
+        catch (FormatException ex)
+        {
+            throw new InvalidBalanceContinuationException(ex);
+        }
+        catch (System.Text.Json.JsonException ex)
         {
             throw new InvalidBalanceContinuationException(ex);
         }
     }
 
-    public async Task<LedgerEntry?> GetLedgerEntryAsync(string ownerId, string balanceId, string entryId, CancellationToken cancellationToken)
+    public async Task<CashHistoryEntry?> GetLedgerEntryAsync(string ownerId, string balanceId, string entryId, CancellationToken cancellationToken)
     {
-        if (await GetAsync(ownerId, balanceId, cancellationToken) is null)
+        var balance = await GetAsync(ownerId, balanceId, cancellationToken);
+        if (balance is null)
             return null;
-        try
-        {
-            var entry = (await container.ReadItemAsync<LedgerDocument>(entryId, new PartitionKey(ownerId),
-                cancellationToken: cancellationToken)).Resource;
-            if (entry.Kind != "balance-ledger" || entry.OwnerId != ownerId || entry.BalanceId != balanceId)
-                return null;
-            return ToEntry(entry);
-        }
-        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
-        {
-            return null;
-        }
+        var entries = await ReconstructLedger(ownerId, balance, cancellationToken);
+        return entries?.FirstOrDefault(entry => entry.Id == entryId);
     }
 
     public async Task<LedgerWriteResult> AdjustCashAsync(string ownerId, string balanceId, Guid requestId, string operation,
@@ -289,12 +337,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         if (!FinancialAmounts.IsRepresentable(resultingCash))
             return await ReceiptOr(ownerId, receiptId, fingerprint, LedgerWriteStatus.LimitExceeded, cancellationToken);
 
-        var entry = new LedgerDocument
-        {
-            Id = Guid.NewGuid().ToString("N"), OwnerId = ownerId, ProfileId = profile.Resource.Id,
-            BalanceId = balanceId, Operation = operation, AmountCents = delta,
-            CashAfterCents = resultingCash, CreatedAt = clock.GetUtcNow()
-        };
+        var entry = CreateLedgerEntry(ownerId, profile.Resource.Id, balanceId, operation, delta, resultingCash);
         var receipt = new FinancialReceipt
         {
             Id = receiptId, OwnerId = ownerId, ProfileId = profile.Resource.Id, BalanceId = balanceId,
@@ -356,22 +399,6 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         {
             return null;
         }
-    }
-
-    public async Task<InvestmentWriteResult> ReplayHistoricalInvestmentAsync(string ownerId, string balanceId, Guid requestId,
-        string terms, decimal principal, DateOnly startDate, string version, CancellationToken cancellationToken)
-    {
-        var investmentType = investments.FindValid("fixed-rate", terms);
-        if (investmentType is null || startDate > DateOnly.FromDateTime(clock.GetUtcNow().UtcDateTime) ||
-            !FinancialAmounts.TryCents(principal, out var principalCents))
-            return new InvestmentWriteResult(InvestmentWriteStatus.ValidationFailed);
-        var receiptId = "investment-request-" + requestId.ToString("N");
-        var fingerprint = AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new
-            { balanceId, type = investmentType.Id, terms, origin = "historical", principalCents, startDate = (DateOnly?)startDate }));
-        var receipt = await ReadMutationReceipt(ownerId, receiptId, fingerprint, "investment", cancellationToken);
-        return receipt is null ? new InvestmentWriteResult(InvestmentWriteStatus.CreationDisabled)
-            : receipt.Matches ? await ReplayInvestment(receipt.Receipt, ownerId, balanceId, cancellationToken)
-            : new InvestmentWriteResult(InvestmentWriteStatus.Conflict);
     }
 
     public async Task<InvestmentWriteResult> CreateInvestmentAsync(string ownerId, string balanceId, Guid requestId,
@@ -472,13 +499,13 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         var investmentId = Guid.NewGuid().ToString("N");
         var payoutId = Guid.NewGuid().ToString("N");
         var fundingId = Guid.NewGuid().ToString("N");
-        var documents = await ReadCashHistory(ownerId, profile.Resource.Id, balanceId, cancellationToken);
-        var history = documents.Select(ToCashHistoryEvent).ToList();
-        history.Add(new CashHistoryEvent(payoutId, effectiveDate, now, journeyId, 0, payoutCents));
-        history.Add(new CashHistoryEvent(fundingId, effectiveDate, now, journeyId, 1, -payoutCents));
         IReadOnlyList<CashHistoryPoint> reconstructed;
         try
         {
+            var documents = await ReadCashHistory(ownerId, profile.Resource.Id, balanceId, cancellationToken);
+            var history = documents.Select(ToCashHistoryEvent).ToList();
+            history.Add(new CashHistoryEvent(payoutId, effectiveDate, now, journeyId, 0, payoutCents));
+            history.Add(new CashHistoryEvent(fundingId, effectiveDate, now, journeyId, 1, -payoutCents));
             reconstructed = CashHistory.Reconstruct(history);
         }
         catch (InvalidOperationException)
@@ -519,7 +546,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
         {
             Id = id, OwnerId = ownerId, ProfileId = profile.Resource.Id, BalanceId = balanceId,
             Operation = operation, AmountCents = cents, SourceId = sourceId, CreatedAt = now,
-            EffectiveOn = effectiveDate, TransactionId = journeyId, Sequence = sequence,
+            EffectiveOn = effectiveDate, TransactionId = journeyId, Sequence = sequence, Historical = true,
             CashAfterCents = reconstructed.Single(point => point.Event.Id == id).CashAfterCents
         };
         var payoutEntry = Entry(payoutId, "gig-payout", payoutCents, gigId, 0);
@@ -561,8 +588,8 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
             {
                 if (entry.Kind != "balance-ledger" || entry.OwnerId != ownerId || entry.ProfileId != profileId ||
                     entry.BalanceId != balanceId ||
-                    (entry.EffectiveOn.HasValue != (entry.TransactionId is not null)) ||
-                    (entry.EffectiveOn.HasValue != entry.Sequence.HasValue))
+                    !entry.EffectiveOn.HasValue || string.IsNullOrWhiteSpace(entry.TransactionId) ||
+                    !entry.Sequence.HasValue)
                     throw new InvalidOperationException("The stored cash history is invalid.");
                 history.Add(entry);
             }
@@ -571,8 +598,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
     }
 
     private static CashHistoryEvent ToCashHistoryEvent(LedgerDocument entry) =>
-        new(entry.Id, entry.EffectiveOn ?? DateOnly.FromDateTime(entry.CreatedAt.UtcDateTime),
-            entry.CreatedAt, entry.TransactionId ?? entry.Id, entry.Sequence ?? 0, entry.AmountCents);
+        new(entry.Id, entry.EffectiveOn!.Value, entry.CreatedAt, entry.TransactionId!, entry.Sequence!.Value, entry.AmountCents);
 
     public async Task<HistoricalJourneyUndoResult> UndoHistoricalJourneyAsync(string ownerId, string balanceId, string journeyId,
         Guid requestId, string balanceVersion, CancellationToken cancellationToken)
@@ -636,7 +662,7 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
             entry.Id == id && entry.Kind == "balance-ledger" && entry.OwnerId == ownerId &&
             entry.ProfileId == profile.Resource.Id && entry.BalanceId == balanceId && entry.Operation == operation &&
             entry.SourceId == source && entry.AmountCents == amount && entry.EffectiveOn == journey.EffectiveDate &&
-            entry.CreatedAt == journey.RecordedAt && entry.TransactionId == journeyId && entry.Sequence == sequence;
+            entry.CreatedAt == journey.RecordedAt && entry.TransactionId == journeyId && entry.Sequence == sequence && entry.Historical;
         if (!IsJourneyEntry(payout, journey.PayoutEntryId, "gig-payout", gig.Id, gig.PayoutCents, 0) ||
             !IsJourneyEntry(funding, journey.FundingEntryId, "investment-funding", investment.Id, -gig.PayoutCents, 1))
             return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
@@ -645,14 +671,14 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
             string.IsNullOrEmpty(fundingResponse.ETag))
             throw new InvalidOperationException("The stored historical journey has no version.");
 
-        var documents = await ReadCashHistory(ownerId, profile.Resource.Id, balanceId, cancellationToken);
-        if (documents.Count(entry => IsJourneyEntry(entry, payout.Id, "gig-payout", gig.Id, gig.PayoutCents, 0)) != 1 ||
-            documents.Count(entry => IsJourneyEntry(entry, funding.Id, "investment-funding", investment.Id, -gig.PayoutCents, 1)) != 1 ||
-            documents.Any(entry => entry.Id != payout.Id && entry.Id != funding.Id &&
-                (entry.SourceId == gig.Id || entry.SourceId == investment.Id || entry.TransactionId == journeyId)))
-            return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
         try
         {
+            var documents = await ReadCashHistory(ownerId, profile.Resource.Id, balanceId, cancellationToken);
+            if (documents.Count(entry => IsJourneyEntry(entry, payout.Id, "gig-payout", gig.Id, gig.PayoutCents, 0)) != 1 ||
+                documents.Count(entry => IsJourneyEntry(entry, funding.Id, "investment-funding", investment.Id, -gig.PayoutCents, 1)) != 1 ||
+                documents.Any(entry => entry.Id != payout.Id && entry.Id != funding.Id &&
+                    (entry.SourceId == gig.Id || entry.SourceId == investment.Id || entry.TransactionId == journeyId)))
+                return await HistoricalJourneyUndoReceiptOr(ownerId, balanceId, receiptId, fingerprint, HistoricalJourneyUndoStatus.Conflict, cancellationToken);
             var original = CashHistory.Reconstruct(documents.Select(ToCashHistoryEvent));
             var remaining = CashHistory.Reconstruct(documents.Where(entry => entry.Id != payout.Id && entry.Id != funding.Id)
                 .Select(ToCashHistoryEvent));
@@ -1111,13 +1137,18 @@ public sealed class CosmosBalanceStore(Container container, TimeProvider clock, 
     }
 
     private LedgerDocument CreateLedgerEntry(string ownerId, string profileId, string balanceId,
-        string operation, long amountCents, long cashAfterCents, string? sourceId = null) =>
-        new()
+        string operation, long amountCents, long cashAfterCents, string? sourceId = null)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var now = clock.GetUtcNow();
+        return new()
         {
-            Id = Guid.NewGuid().ToString("N"), OwnerId = ownerId, ProfileId = profileId,
+            Id = id, OwnerId = ownerId, ProfileId = profileId,
             BalanceId = balanceId, Operation = operation, AmountCents = amountCents,
-            CashAfterCents = cashAfterCents, SourceId = sourceId, CreatedAt = clock.GetUtcNow()
+            CashAfterCents = cashAfterCents, SourceId = sourceId, CreatedAt = now,
+            EffectiveOn = DateOnly.FromDateTime(now.UtcDateTime), TransactionId = id, Sequence = 0
         };
+    }
 
     private async Task<InvestmentWriteResult> ReplayInvestment(MutationReceipt receipt, string ownerId,
         string balanceId, CancellationToken cancellationToken)

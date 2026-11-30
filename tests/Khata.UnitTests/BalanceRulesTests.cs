@@ -78,6 +78,15 @@ public class BalanceRulesTests
     }
 
     [Fact]
+    public void CashHistoryAllowsNegativeBalancesOnlyWhenRequested()
+    {
+        var reversal = new CashHistoryEvent("reversal", new DateOnly(2025, 1, 1),
+            new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero), "reversal", 0, -100);
+        Assert.Throws<InvalidOperationException>(() => CashHistory.Reconstruct([reversal]));
+        Assert.Equal(-100, CashHistory.Reconstruct([reversal], allowNegative: true)[0].CashAfterCents);
+    }
+
+    [Fact]
     public void CashHistoryRejectsInconsistentEventsAndUnrepresentableBalances()
     {
         var date = new DateOnly(2025, 1, 1);

@@ -39,7 +39,7 @@ its current value is unavailable.
 
 ## Financial model and API
 
-Keep financial records in the existing Cosmos `managed-profiles` container,
+Keep financial records in the shared Cosmos `khata-data` container,
 partitioned by `/ownerId`. Each profile references exactly one balance with
 its own ID, currency, and available cash. Store investments, gigs, and
 immutable ledger entries as balance children; the cash child is represented
@@ -78,7 +78,6 @@ Resolve the balance from the profile, then use these owner-scoped routes:
 | `GET /api/balances/{balanceId}/cash` | Get the cash child resource. |
 | `GET /api/balances/{balanceId}/investments` | List investments. |
 | `POST /api/balances/{balanceId}/investments` | Create an unfunded investment. |
-| `POST /api/balances/{balanceId}/investments/historical` | Retired for new writes; matching previously committed requests can replay. |
 | `POST /api/balances/{balanceId}/historical-journeys` | Record a complete historical gig, payout and fully funded investment. |
 | `DELETE /api/balances/{balanceId}/historical-journeys/{journeyId}` | Remove the complete journey while retaining an audit snapshot. |
 | `GET /api/balances/{balanceId}/investments/{investmentId}` | Get an investment. |
@@ -86,8 +85,8 @@ Resolve the balance from the profile, then use these owner-scoped routes:
 | `POST /api/balances/{balanceId}/gigs` | Create a gig. |
 | `GET /api/balances/{balanceId}/gigs/{gigId}` | Get a gig. |
 | `PUT /api/balances/{balanceId}/gigs/{gigId}` | Edit details or change state, including payout or reversal. |
-| `GET /api/balances/{balanceId}/ledger` | List ledger entries. |
-| `GET /api/balances/{balanceId}/ledger/{entryId}` | Get a ledger entry. |
+| `GET /api/balances/{balanceId}/ledger` | List chronological cash entries, newest effective event first. |
+| `GET /api/balances/{balanceId}/ledger/{entryId}` | Get a reconstructed cash entry. |
 | `POST /api/balances/{balanceId}/ledger` | Record a manual cash deposit or withdrawal. |
 | `POST /api/balances/{balanceId}/transition` | Move value between two eligible children of this balance. |
 
@@ -101,6 +100,26 @@ whether the request was replayed. Both operations require the balance's
 `If-Match` version and a GUID `Idempotency-Key`; retries use the same key and
 payload. A changed request or stale version conflicts, as do an invalid cash
 history or dependent entries.
+
+Ledger list and detail reads return `amount`, reconstructed `cashAfter`,
+`effectiveOn`, `recordedAt`, `transactionId`, `sequence` and `historical`.
+The list orders events by effective date, recording timestamp, transaction ID,
+sequence and entry ID, reversed for newest-first display. Ordinary entries use
+their recording date in UTC as the effective date. Historical journey payout
+and funding share a transaction and are sequenced together. Reads allow negative
+balances caused by existing payout reversals; journey creation and removal
+still reject a history with negative intermediate balances.
+
+This is a breaking change from recorded-order ledger reads. Cash adjustment
+and gig mutation ledger receipts return `cashAfterAtRecording` and `recordedAt`:
+the recorded balance is the original outcome, not the reconstructed historical
+balance, and a replay returns the same snapshot. A ledger continuation token is
+bound to the owner, balance, balance version and reconstructed history. A
+changed history produces `409` with `history-changed` and requires restarting
+from the first page; inconsistent history produces `409` with `history-invalid`.
+Each list page and detail read currently loads and reconstructs the complete
+cash history, so cost and latency grow with history size. These checks are not
+a verified Cosmos snapshot guarantee under concurrent writes and deletion.
 
 The transition request identifies source and destination as cash or an
 investment ID, plus an amount and relevant versions. Both must belong to the
@@ -147,13 +166,15 @@ all financial operations, and rollout safety are verified.
 Historical journey writes additionally require `HistoricalJourney__Enabled`
 to be `true`; it defaults to false even when financial writes are enabled.
 The balance response's `historicalJourneyEnabled` reports both gates. Keep
-the journey gate disabled until chronological ledger reads, live Cosmos
-validation and rollout checks are complete.
+the journey gate disabled until live Cosmos validation of chronological reads,
+concurrency and deletion races, compatibility and rollout checks are complete.
+Deploy compatible API and UI together and drain old API versions before
+allowing backdated writes; old readers expose recording-order snapshots.
 
-Create the balance atomically with each new profile. For existing profiles,
-initialize the missing balance idempotently; prompt for its currency before
-financial activity and initialize an empty ledger and zero cash safely.
-Deploy schema-compatible backend and deletion coordination before exposing
+Create the balance atomically with each new profile, and prompt for its currency
+before financial activity. Profiles missing a balance are invalid; there is no
+legacy initialization. Deploy the new empty container and compatible backend
+and deletion coordination before exposing
 financial actions. Review backup retention and privacy obligations for
 children's data; avoid names and financial details in logs.
 
@@ -161,4 +182,4 @@ Test owner isolation, pagination, date and amount validation, compound-growth
 rounding, missing market prices, deposits and investment funding/closure.
 Test duplicate requests, stale versions, concurrent completion and reversal,
 negative balances, and deletion races and recovery. Verify the page and APIs
-against development Cosmos, including upgrades of existing profiles.
+against development Cosmos using the new container.

@@ -326,6 +326,7 @@ export default function HistoricalJourney({ balance, session, onChanged, childre
             {fields.description.trim() && <p className="story-small"><strong>Notes:</strong> {fields.description}</p>}
             <h2 className="journey-subheading">What happens to cash?</h2><CashEffect payout={fields.payout} />
             <p className="story-small story-muted">These are virtual records, not real money. You can remove the entire journey later if it is incorrect.</p>
+            <p className="story-small story-muted">Recording a journey requires cash history with no negative balances, even if current cash is nonnegative.</p>
             {error && <p className="notice" role="alert">{error}</p>}
             <div className="actions journey-actions"><button className="button" type="button" disabled={saving || !enabled} onClick={() => submit(null)}>{saving ? 'Recording...' : 'Record journey'}</button>
               <button className="button button-outline" type="button" disabled={saving} onClick={() => setMode('form')}>Edit details</button>
@@ -337,6 +338,7 @@ export default function HistoricalJourney({ balance, session, onChanged, childre
     ) : mode === 'remove' ? <section className="story-panel journey-workflow" aria-labelledby="journey-remove-title">
       <p className="story-eyebrow">REMOVE HISTORICAL JOURNEY</p><h2 id="journey-remove-title" tabIndex={-1} data-journey-heading>Remove this whole journey?</h2>
       <p className="story-note">This removes the gig, payout, investment and funding entry from normal views. An audit record is retained.</p>
+      <p className="story-small story-muted">Removal requires cash history with no negative balances, even if current cash is nonnegative.</p>
       <dl className="journey-summary">
         {selected.name && <div><dt>Gig</dt><dd>{selected.name}</dd></div>}
         <div><dt>Payout &amp; investment date</dt><dd>{displayDate(selected.date)}</dd></div>

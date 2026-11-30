@@ -9,6 +9,6 @@
     "Auth__CredentialSource": "AzureCli",
     "Cosmos__Endpoint": "",
     "Cosmos__Database": "khata",
-    "Cosmos__Container": "authentication"
+    "Cosmos__Container": "khata-data"
   }
 }

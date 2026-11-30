@@ -1,11 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import HistoricalJourney from './HistoricalJourney';
 
-async function getJson(url, signal) {
+async function getJson(url, signal, chronological = false) {
   const response = await fetch(url, { cache: 'no-store', signal });
   if (response.status === 401) {
     window.location.replace('/');
     throw new Error('Session expired');
+  }
+  if (chronological && response.status === 409) {
+    const body = await response.json();
+    throw new Error(body.code === 'history-changed' ? 'history-changed' :
+      body.code === 'history-invalid' ? 'history-invalid' : 'request-failed');
   }
   if (!response.ok) throw new Error(response.status === 404 ? 'not-found' : 'request-failed');
   return response.json();
@@ -33,42 +38,57 @@ function useResource(url) {
   return { ...state, retry: () => setAttempt(value => value + 1), refresh };
 }
 
-function usePage(url, revision) {
-  const [state, setState] = useState({ status: 'loading', items: [], token: null, failedToken: null });
+function usePage(url, revision, chronological = false) {
+  const [state, setState] = useState({ url, status: 'loading', items: [], token: null, failedToken: null, reason: null });
   const [attempt, setAttempt] = useState(0);
+  const generation = useRef(0);
   useEffect(() => {
     if (!url) return;
     const controller = new AbortController();
-    setState({ status: 'loading', items: [], token: null, failedToken: null });
-    getPage(url, controller.signal)
-      .then(page => setState({ status: 'ready', items: page.items, token: page.continuationToken, failedToken: null }))
+    const currentGeneration = ++generation.current;
+    setState({ url, status: 'loading', items: [], token: null, failedToken: null, reason: null });
+    getPage(url, controller.signal, chronological)
+      .then(page => {
+        if (generation.current === currentGeneration)
+          setState({ url, status: 'ready', items: page.items, token: page.continuationToken, failedToken: null, reason: null });
+      })
       .catch(error => {
-        if (error.name !== 'AbortError') setState({ status: 'error', items: [], token: null, failedToken: null });
+        if (error.name !== 'AbortError' && generation.current === currentGeneration)
+          setState({ url, status: 'error', items: [], token: null, failedToken: null, reason: error.message });
       });
     return () => controller.abort();
-  }, [url, attempt, revision]);
+  }, [url, attempt, revision, chronological]);
 
   async function loadMore(token) {
+    const currentGeneration = generation.current;
     setState(current => ({ ...current, status: 'loading-more', failedToken: null }));
     try {
       const query = new URLSearchParams({ continuationToken: token });
-      const page = await getPage(`${url}?${query}`);
-      setState(current => ({ status: 'ready', items: [...current.items, ...page.items], token: page.continuationToken, failedToken: null }));
-    } catch {
-      setState(current => ({ ...current, status: 'more-error', failedToken: token }));
+      const page = await getPage(`${url}?${query}`, undefined, chronological);
+      if (generation.current === currentGeneration)
+        setState(current => ({ ...current, status: 'ready', items: [...current.items, ...page.items], token: page.continuationToken, failedToken: null, reason: null }));
+    } catch (error) {
+      if (generation.current === currentGeneration)
+        setState(current => chronological && ['history-changed', 'history-invalid'].includes(error.message)
+          ? { ...current, status: 'error', items: [], token: null, failedToken: null, reason: error.message }
+          : { ...current, status: 'more-error', failedToken: token, reason: error.message });
     }
   }
 
+  const visible = state.url === url ? state : { status: 'loading', items: [], token: null, failedToken: null, reason: null };
   return {
-    ...state,
+    ...visible,
     retry: () => setAttempt(value => value + 1),
-    loadMore: () => loadMore(state.failedToken ?? state.token),
+    loadMore: () => loadMore(visible.failedToken ?? visible.token),
   };
 }
 
-async function getPage(url, signal) {
-  const page = await getJson(url, signal);
-  if (!Array.isArray(page.items) || (page.continuationToken != null && typeof page.continuationToken !== 'string'))
+async function getPage(url, signal, chronological = false) {
+  const page = await getJson(url, signal, chronological);
+  if (!Array.isArray(page.items) || (page.continuationToken != null && typeof page.continuationToken !== 'string') ||
+      (chronological && page.items.some(item => typeof item.id !== 'string' || typeof item.operation !== 'string' ||
+        !validAmount(item.amount) || !validAmount(item.cashAfter) || !/^\d{4}-\d{2}-\d{2}$/.test(item.effectiveOn) ||
+        !dateLabel(item.effectiveOn) || !dateLabel(item.recordedAt) || typeof item.historical !== 'boolean')))
     throw new Error('Invalid list response');
   return page;
 }
@@ -145,9 +165,9 @@ function Investments({ balance, currency, detailed, profileId, revision, journey
             {investment.state === 'unfunded' ? 'Not funded' : `Original amount: ${money(investment.principal, currency)}`}
             {investment.fundedOn && ` · ${investment.origin === 'historical' ? 'Started' : 'Funded'} ${dateLabel(investment.fundedOn)}`}
           </p>
-          {investment.origin === 'historical' && <p className="story-muted story-small">{investment.journeyId
-            ? `Part of a historical gig and investment journey${dateLabel(investment.recordedAt) ? ` recorded on ${dateLabel(investment.recordedAt)}` : ''}.`
-            : `Recorded as already funded${dateLabel(investment.recordedAt) ? ` on ${dateLabel(investment.recordedAt)}` : ''} · No cash deducted`}</p>}
+          {investment.journeyId && <p className="story-muted story-small">
+            {`Part of a historical gig and investment journey${dateLabel(investment.recordedAt) ? ` recorded on ${dateLabel(investment.recordedAt)}` : ''}.`}
+          </p>}
           {investment.state === 'active' && (valuationAvailable ? (
             <dl className="story-investment-values">
               <div><dt>Current value · {valuationDate}</dt><dd>{money(investment.currentValue, currency)}</dd></div>
@@ -203,14 +223,21 @@ function Gigs({ balanceId, currency, revision, journey }) {
 }
 
 function Ledger({ balanceId, currency, revision }) {
-  const page = usePage(`/api/balances/${encodeURIComponent(balanceId)}/ledger`, revision);
+  const page = usePage(`/api/balances/${encodeURIComponent(balanceId)}/ledger`, revision, true);
   return (
     <section className="story-panel" aria-labelledby="ledger-title">
       <h2 id="ledger-title">Latest money moments</h2>
-      <PageStatus page={page} name="activity" empty="No activity yet." />
+      {page.status === 'error' ? <div role="alert">
+        <p>{page.reason === 'history-changed' ? 'Activity changed while loading. Reload from the beginning.' :
+          page.reason === 'history-invalid' ? 'Chronological cash history cannot be reconstructed.' : 'Chronological activity is unavailable.'}</p>
+        <button className="story-link" type="button" onClick={page.retry}>Reload activity</button>
+      </div> : <PageStatus page={page} name="activity" empty="No activity yet." />}
       {page.items.length > 0 && <ul className="story-list">{page.items.map(entry => (
         <li className="story-row" key={entry.id}>
-          <div><strong>{label(entry.operation)}</strong><p className="story-muted story-small">{dateLabel(entry.createdAt)}</p></div>
+          <div><strong>{label(entry.operation)}</strong>
+            <p className="story-muted story-small">{dateLabel(entry.effectiveOn)}
+              {entry.historical && ` · Recorded ${dateLabel(entry.recordedAt)}`}</p>
+            <p className="story-muted story-small">Cash immediately after this event: {money(entry.cashAfter, currency)}</p></div>
           <strong>{money(entry.amount, currency)}</strong>
         </li>
       ))}</ul>}
