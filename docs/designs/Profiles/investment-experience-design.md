@@ -72,8 +72,9 @@ Balance reads calculate totals across investment pages and net worth at one
 UTC date. Unfunded and closed records are excluded; unavailable valuations,
 balance changes, repeated continuation tokens and the 500-page safety limit
 leave totals unavailable. Consistency relies on strong Cosmos reads and
-financial writes updating the balance version. The implementation is not yet
-verified against the deployed API. The profile and investment pages allow
+financial writes updating the balance version. The deployed single-investment
+happy path is verified; live multi-page and concurrency behavior remain
+unverified. The profile and investment pages allow
 creation of an unfunded fixed-rate investment and a separate funding action;
 an unfunded investment can be funded later.
 

@@ -117,8 +117,9 @@ These tasks are not complete and do not authorize enabling financial writes.
   closed investments. They report unavailable for an unvalued investment,
   changed balance, repeated continuation token, or more than 500 pages. The
   version check relies on the API's configured strong Cosmos consistency and
-  financial mutations updating the balance version. Verify against the deployed
-  API and development Cosmos before considering this complete.
+  financial mutations updating the balance version. The single-investment
+  deployed happy path is verified; live multi-page and concurrency behavior
+  remain unverified.
 - [ ] **Partially implemented:** Parents can create a fixed-rate investment
   and separately fund it from available cash. Unfunded investments remain
   visible and can be funded later. The deployed happy path has been verified;
@@ -160,15 +161,17 @@ These tasks are not complete and do not authorize enabling financial writes.
 
 - Balance API unit tests cover empty and multi-page totals, unavailable
   valuations, changed balances, repeated tokens and missing currency. The
-  frontend production build passed. The full unit suite passed with nine live
-  Cosmos tests skipped; aggregate totals have not yet been deployed or verified
-  against development Cosmos.
+  frontend production build and full unit suite passed, with nine live Cosmos
+  tests skipped. Development deployment succeeded; an authenticated browser
+  showed $12 cash, $8 invested and $20 net worth for the synthetic profile,
+  and $8 on its investments page. Live multi-page and concurrency behavior
+  remain unverified.
 - An authenticated Safari session against development created a synthetic
   profile, set its currency to USD, recorded a completed $20 virtual gig, and
   funded a new 5% fixed-rate investment with $8. The UI showed $12 cash, an
   active investment with an $8 original and current value, and both ledger
-  events; these persisted after reload. Aggregate investment value and net
-  worth remain unavailable. The synthetic profile remains in development.
+  events; these persisted after reload. The synthetic profile remains in
+  development.
 - A development Cosmos test passed for a planned gig, completed payout,
   fixed-rate investment creation and funding, same-key retries, owner
   isolation and ledger entries. Mocked browser checks covered the core flow,
