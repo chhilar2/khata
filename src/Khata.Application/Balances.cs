@@ -42,6 +42,9 @@ public sealed record HistoricalJourneyWriteResult(HistoricalJourneyWriteStatus S
 public sealed record HistoricalJourneyUndo(string JourneyId, string AuditId, DateTimeOffset UndoneAt);
 public enum HistoricalJourneyUndoStatus { Undone, Replayed, Missing, Conflict, InvalidHistory, ReceiptLimitReached }
 public sealed record HistoricalJourneyUndoResult(HistoricalJourneyUndoStatus Status, HistoricalJourneyUndo? Undo = null);
+public sealed record JourneyRecoveryRequest(Guid RequestId, string Operation, string Version, string? Body, string? JourneyId);
+public enum JourneyRecoveryStatus { Prepared, Completed, Discarded, Conflict, Missing }
+public sealed record JourneyRecoveryResult(JourneyRecoveryStatus Status, JourneyRecoveryRequest? Request = null);
 
 public enum TransitionStatus { Updated, Replayed, Missing, Conflict, ValidationFailed,
     InsufficientFunds, LimitExceeded, ValueUnavailable, ReceiptLimitReached }
@@ -67,6 +70,17 @@ public interface IBalanceStore
         string version, CancellationToken cancellationToken);
     Task<HistoricalJourneyUndoResult> UndoHistoricalJourneyAsync(string ownerId, string balanceId, string journeyId,
         Guid requestId, string balanceVersion, CancellationToken cancellationToken);
+    Task<JourneyRecoveryResult> PrepareJourneyRecoveryAsync(string ownerId, string balanceId,
+        JourneyRecoveryRequest request, CancellationToken cancellationToken);
+    Task<JourneyRecoveryResult> GetJourneyRecoveryAsync(string ownerId, string balanceId, CancellationToken cancellationToken);
+    Task<JourneyRecoveryResult> DiscardJourneyRecoveryAsync(string ownerId, string balanceId, Guid requestId,
+        CancellationToken cancellationToken);
+    Task<JourneyRecoveryResult> AcknowledgeJourneyRecoveryAsync(string ownerId, string balanceId, Guid requestId,
+        CancellationToken cancellationToken);
+    Task<HistoricalJourneyWriteResult> ExecutePreparedJourneyCreationAsync(string ownerId, string balanceId,
+        Guid requestId, CancellationToken cancellationToken);
+    Task<HistoricalJourneyUndoResult> ExecutePreparedJourneyUndoAsync(string ownerId, string balanceId,
+        Guid requestId, CancellationToken cancellationToken);
     Task<GigPage?> ListGigsAsync(string ownerId, string balanceId, string? continuationToken, CancellationToken cancellationToken);
     Task<Gig?> GetGigAsync(string ownerId, string balanceId, string gigId, CancellationToken cancellationToken);
     Task<GigWriteResult> CreateGigAsync(string ownerId, string balanceId, Guid requestId,

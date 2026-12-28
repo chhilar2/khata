@@ -11,7 +11,8 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
 - Owner-scoped APIs exist for balance discovery, USD currency setup, cash
   lookup, ledger listing and entry lookup, and manual deposit/withdrawal.
   Cash adjustments use conditional updates, transactional ledger entries and
-  idempotency receipts. Net worth is currently reported as unavailable.
+  idempotency receipts. Balance reads calculate investment totals and net worth
+  when all active investments can be valued and the balance remains unchanged.
 - Profile deletion marks the profile, removes associated records in bounded
   batches and can be resumed. The profile creation receipt is removed with
   the profile; retrying the original creation after deletion can recreate it.
@@ -19,8 +20,9 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
 - Application-level rules cover gig payout/reversal, investment transfers,
   and daily, monthly, quarterly, annual and simple growth. Persistence and
   endpoints remain incomplete and have not been verified for financial use.
-- `FinancialFeatures__Enabled` defaults to disabled; currency changes and
-  cash adjustments are gated. Do not enable financial writes yet.
+- `FinancialFeatures__Enabled` defaults to disabled in the application;
+  currency changes and cash adjustments are gated. Development enables
+  financial writes for testing; release verification remains outstanding.
 - Investment and gig domain records, persisted Cosmos documents, paginated
   owner-scoped reads, creation/update mutations and balance transition hooks
   are now connected to the balance store and API routes. Fixed-rate and
@@ -33,12 +35,14 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
 - The profile and investment pages use the selected Story design, with
   paginated investment, gig and ledger reads, independent errors and retries,
   and a link to profile editing and deletion. Available individual investment
-  values and growth are shown with their valuation dates; aggregate values
-  remain unavailable. Standalone historical investment creation has been
+  values and growth are shown with their valuation dates; aggregate values are
+  shown when available. Standalone historical investment creation has been
   removed. When a balance has
   no currency, parents can set it to USD separately in profile editing;
-  investment views link there and explain the requirement. The guided
-  create-and-fund flow is not yet available.
+  investment views link there and explain the requirement. Parents can add
+  planned or completed gigs, complete planned gigs, create fixed-rate
+  investments and fund unfunded investments from cash when financial writes
+  are enabled.
 
 ## Remaining work
 
@@ -79,18 +83,21 @@ of scope. The new container starts empty; existing records are not migrated.
 - [ ] **Partially implemented:** Option B provides a one-page guided form,
   live preview, review and whole-journey removal. Same-tab pending requests
   retain their exact key and payload for retry; clearing recovery requires an
-  explicit warning and confirmation. Implement server-backed recovery with one
-  unresolved request per profile, visible and resumable across devices; new
-  journey actions wait until it is resolved or explicitly discarded. A request
-  that never reaches the server cannot be recovered. This recovery is not yet
-  implemented; deployed end-to-end verification remains outstanding. An
-  internal persistence foundation now reserves one request per balance and
-  fences delayed preparation after discard with a durable marker. It is not
-  connected to the API, UI or financial mutations. Execution and discard
-  still need a shared atomic guard, completed-outcome acknowledgement, capacity
-  limits that retain fencing markers for the profile's lifetime, and
-  cross-device and deletion-race verification before this foundation can be
-  used.
+  explicit warning and confirmation. Server-backed recovery with one unresolved
+  request per profile is exposed by the API and loaded by the UI, but journey
+  creation recovery has a payload mismatch and is not yet reliably resumable
+  across devices. New journey actions wait until recovery is resolved or
+  explicitly discarded. A request that never reaches the server cannot be
+  recovered. Deployed end-to-end verification remains outstanding. An
+  internal store protocol reserves one request per balance and fences delayed
+  preparation after discard with a durable marker. Guarded creation and removal
+  atomically complete the recovery record with their financial writes;
+  acknowledgement releases the slot while retaining the marker.
+  the protocol is now connected to the journey API and UI: journey creation and
+  removal prepare and execute through guarded recovery methods. Remaining work:
+  establish a capacity limit that retains markers for the profile's lifetime,
+  drain older API versions, and verify cross-device and deletion races before
+  enabling it.
 - [ ] Verify owner isolation, backdated events, negative-balance
   checks, concurrent writes/deletes, idempotency and real Cosmos workflows.
 
@@ -105,12 +112,22 @@ These tasks are not complete and do not authorize enabling financial writes.
   unavailable reason for unsupported valuation, invalid funding details and
   calculation overflow. Closed records retain their separate closing value.
   Complete validation and integration of valuation responses.
-- [ ] Provide complete investment totals and net worth across all pages, or
-  report them unavailable when any required value cannot be calculated.
-- [ ] Complete the guided create-and-fund flow and verify accessibility and
-  mobile layouts. The previous standalone historical form has been removed.
-- [ ] Handle separate create/fund operations, unknown outcomes, safe retries,
-  stale versions and recovery of the same unfunded investment.
+- [ ] **Partially implemented:** Balance reads calculate investment totals
+  across pages and net worth at one UTC valuation date, excluding unfunded and
+  closed investments. They report unavailable for an unvalued investment,
+  changed balance, repeated continuation token, or more than 500 pages. The
+  version check relies on the API's configured strong Cosmos consistency and
+  financial mutations updating the balance version. Verify against the deployed
+  API and development Cosmos before considering this complete.
+- [ ] **Partially implemented:** Parents can create a fixed-rate investment
+  and separately fund it from available cash. Unfunded investments remain
+  visible and can be funded later. The deployed happy path has been verified;
+  accessibility verification remains outstanding. The previous standalone
+  historical form has been removed.
+- [ ] **Partially implemented:** Same-tab requests retain their idempotency key
+  and exact payload for retries across reloads. After a conflict or uncertain
+  outcome, clearing recovery requires confirmation and refreshed activity.
+  Verify stale versions, lost browser storage and multi-device behavior.
 - [ ] **Partially implemented:** Show individual values, growth, valuation
   dates, historical origin and unavailable states in the profile and investment
   views. Complete the remaining Option A experience.
@@ -141,14 +158,43 @@ These tasks are not complete and do not authorize enabling financial writes.
 
 ## Last verification
 
-- Five opt-in store tests passed against development Azure Cosmos using the
+- Balance API unit tests cover empty and multi-page totals, unavailable
+  valuations, changed balances, repeated tokens and missing currency. The
+  frontend production build passed. The full unit suite passed with nine live
+  Cosmos tests skipped; aggregate totals have not yet been deployed or verified
+  against development Cosmos.
+- An authenticated Safari session against development created a synthetic
+  profile, set its currency to USD, recorded a completed $20 virtual gig, and
+  funded a new 5% fixed-rate investment with $8. The UI showed $12 cash, an
+  active investment with an $8 original and current value, and both ledger
+  events; these persisted after reload. Aggregate investment value and net
+  worth remain unavailable. The synthetic profile remains in development.
+- A development Cosmos test passed for a planned gig, completed payout,
+  fixed-rate investment creation and funding, same-key retries, owner
+  isolation and ledger entries. Mocked browser checks covered the core flow,
+  insufficient funds, a retry after an uncertain gig response, and recovery
+  across a mobile-sized reload. The new UI was deployed to development; its
+  assets and API health were verified through Front Door. Development enables
+  financial writes for testing; historical journeys remain disabled.
+- Eight opt-in live Cosmos journey-store tests passed against development
+  Azure Cosmos, including recovery execution, discard, acknowledgement,
+  concurrent requests, undo and profile-deletion races.
+- The development API and frontend were deployed to the development Front Door.
+  Deployed health passed, the frontend returned 200, anonymous session access
+  returned 401, and the server-backed historical journey recovery route now
+  resolves to the authenticated API (401 rather than 404). Both
+  `FinancialFeatures__Enabled` and `HistoricalJourney__Enabled` were verified
+  as false after deployment. Authenticated browser writes and live Google
+  sign-in remain manual verification work.
+- Eight opt-in store tests passed against development Azure Cosmos using the
   new shared container, with synthetic records cleaned up: authentication and
   accounts; owner isolation, concurrent journey creation, replay, ledger paging,
   undo and audit; same-key concurrent creation and removal retries; and a
-  profile-deletion race. The fifth checks the internal recovery preparation and
-  discard foundation, including delayed requests and profile deletion. These
-  checks do not exercise the deployed API, browser, TTL expiry, or a complete
-  server-backed recovery workflow.
+  profile-deletion race. Four exercise internal recovery preparation,
+  execution versus discard, acknowledgement, delayed requests, profile
+  deletion and rejection of an unguarded receipt. These checks do not exercise
+  the deployed API, browser, TTL expiry, or a complete server-backed recovery
+  workflow.
 - 20 focused journey-store tests passed, including rejection of negative
   intermediate cash even when the final balance is nonnegative, and a
   conditional creation conflict. These are mocked Cosmos tests.

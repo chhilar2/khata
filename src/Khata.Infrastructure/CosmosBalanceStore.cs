@@ -465,7 +465,13 @@ public sealed partial class CosmosBalanceStore(Container container, TimeProvider
 
     public async Task<HistoricalJourneyWriteResult> RecordHistoricalJourneyAsync(string ownerId, string balanceId, Guid requestId,
         string name, string? description, DateOnly gigStartDate, DateOnly effectiveDate, decimal payout, string terms,
-        string version, CancellationToken cancellationToken)
+        string version, CancellationToken cancellationToken) =>
+        await RecordHistoricalJourneyCoreAsync(ownerId, balanceId, requestId, name, description, gigStartDate, effectiveDate,
+            payout, terms, version, null, cancellationToken);
+
+    private async Task<HistoricalJourneyWriteResult> RecordHistoricalJourneyCoreAsync(string ownerId, string balanceId, Guid requestId,
+        string name, string? description, DateOnly gigStartDate, DateOnly effectiveDate, decimal payout, string terms,
+        string version, JourneyRecoveryGuard? recovery, CancellationToken cancellationToken)
     {
         var type = investments.FindValid("fixed-rate", terms);
         var now = clock.GetUtcNow();
@@ -484,6 +490,8 @@ public sealed partial class CosmosBalanceStore(Container container, TimeProvider
         if (prior is not null)
             return prior.Matches ? await ReplayHistoricalJourney(prior.Receipt, ownerId, balanceId, cancellationToken)
                 : new(HistoricalJourneyWriteStatus.Conflict);
+        if (recovery?.Completed == true)
+            return new(HistoricalJourneyWriteStatus.Conflict);
 
         var balance = await ReadBalance(ownerId, balanceId, cancellationToken);
         var profile = balance is null ? null : await ReadProfile(ownerId, balance.Resource.ProfileId, cancellationToken);
@@ -561,11 +569,14 @@ public sealed partial class CosmosBalanceStore(Container container, TimeProvider
         profile.Resource.ETag = null;
         balance.Resource.ETag = null;
         balance.Resource.ReceiptCount++;
-        using var batch = await container.CreateTransactionalBatch(new PartitionKey(ownerId))
+        var transaction = container.CreateTransactionalBatch(new PartitionKey(ownerId))
             .ReplaceItem(profile.Resource.Id, profile.Resource, new TransactionalBatchItemRequestOptions { IfMatchEtag = profile.ETag })
             .ReplaceItem(balanceId, balance.Resource, new TransactionalBatchItemRequestOptions { IfMatchEtag = version })
             .CreateItem(gig).CreateItem(investment).CreateItem(journey)
-            .CreateItem(payoutEntry).CreateItem(fundingEntry).CreateItem(receipt).ExecuteAsync(cancellationToken);
+            .CreateItem(payoutEntry).CreateItem(fundingEntry).CreateItem(receipt);
+        if (recovery is not null)
+            CompleteRecovery(transaction, recovery);
+        using var batch = await transaction.ExecuteAsync(cancellationToken);
         if (batch.IsSuccessStatusCode)
             return new(HistoricalJourneyWriteStatus.Created, snapshot with
                 { Gig = ToGig(gig, batch[2].ETag), Investment = ToInvestment(investment, batch[3].ETag) });
@@ -601,7 +612,11 @@ public sealed partial class CosmosBalanceStore(Container container, TimeProvider
         new(entry.Id, entry.EffectiveOn!.Value, entry.CreatedAt, entry.TransactionId!, entry.Sequence!.Value, entry.AmountCents);
 
     public async Task<HistoricalJourneyUndoResult> UndoHistoricalJourneyAsync(string ownerId, string balanceId, string journeyId,
-        Guid requestId, string balanceVersion, CancellationToken cancellationToken)
+        Guid requestId, string balanceVersion, CancellationToken cancellationToken) =>
+        await UndoHistoricalJourneyCoreAsync(ownerId, balanceId, journeyId, requestId, balanceVersion, null, cancellationToken);
+
+    private async Task<HistoricalJourneyUndoResult> UndoHistoricalJourneyCoreAsync(string ownerId, string balanceId, string journeyId,
+        Guid requestId, string balanceVersion, JourneyRecoveryGuard? recovery, CancellationToken cancellationToken)
     {
         var receiptId = "historical-journey-undo-" + requestId.ToString("N");
         var fingerprint = AuthenticationService.Hash(System.Text.Json.JsonSerializer.Serialize(new { balanceId, journeyId }));
@@ -609,6 +624,8 @@ public sealed partial class CosmosBalanceStore(Container container, TimeProvider
         if (prior is not null)
             return prior.Matches ? await ReplayHistoricalJourneyUndo(prior.Receipt, ownerId, balanceId, cancellationToken)
                 : new(HistoricalJourneyUndoStatus.Conflict);
+        if (recovery?.Completed == true)
+            return new(HistoricalJourneyUndoStatus.Conflict);
 
         var balance = await ReadBalance(ownerId, balanceId, cancellationToken);
         var profile = balance is null ? null : await ReadProfile(ownerId, balance.Resource.ProfileId, cancellationToken);
@@ -717,7 +734,7 @@ public sealed partial class CosmosBalanceStore(Container container, TimeProvider
         profile.Resource.ETag = null;
         balance.Resource.ETag = null;
         balance.Resource.ReceiptCount++;
-        using var batch = await container.CreateTransactionalBatch(partition)
+        var transaction = container.CreateTransactionalBatch(partition)
             .ReplaceItem(profile.Resource.Id, profile.Resource, new TransactionalBatchItemRequestOptions { IfMatchEtag = profile.ETag })
             .ReplaceItem(balanceId, balance.Resource, new TransactionalBatchItemRequestOptions { IfMatchEtag = balanceVersion })
             .DeleteItem(journey.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = journeyResponse.ETag })
@@ -725,7 +742,10 @@ public sealed partial class CosmosBalanceStore(Container container, TimeProvider
             .DeleteItem(investment.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = investmentResponse.ETag })
             .DeleteItem(payout.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = payoutResponse.ETag })
             .DeleteItem(funding.Id, new TransactionalBatchItemRequestOptions { IfMatchEtag = fundingResponse.ETag })
-            .CreateItem(audit).CreateItem(receipt).ExecuteAsync(cancellationToken);
+            .CreateItem(audit).CreateItem(receipt);
+        if (recovery is not null)
+            CompleteRecovery(transaction, recovery);
+        using var batch = await transaction.ExecuteAsync(cancellationToken);
         if (batch.IsSuccessStatusCode)
             return new(HistoricalJourneyUndoStatus.Undone, outcome);
         if (batch.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict or HttpStatusCode.NotFound)

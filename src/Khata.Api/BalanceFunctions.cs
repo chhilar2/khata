@@ -25,7 +25,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         if (!IsId(profileId)) return Response(request, HttpStatusCode.NotFound);
         var balance = await balances.GetForProfileAsync(session.UserId, profileId, cancellationToken);
         return balance is null ? Response(request, HttpStatusCode.NotFound)
-            : await JsonResponse(request, HttpStatusCode.OK, Format(balance), cancellationToken);
+            : await BalanceResponse(request, session.UserId, balance, cancellationToken);
     }
 
     [Function("GetBalance")]
@@ -38,7 +38,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         if (!IsId(balanceId)) return Response(request, HttpStatusCode.NotFound);
         var balance = await balances.GetAsync(session.UserId, balanceId, cancellationToken);
         return balance is null ? Response(request, HttpStatusCode.NotFound)
-            : await JsonResponse(request, HttpStatusCode.OK, Format(balance), cancellationToken);
+            : await BalanceResponse(request, session.UserId, balance, cancellationToken);
     }
 
     [Function("GetBalanceCash")]
@@ -343,8 +343,24 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             if (terms is null)
                 return await JsonResponse(request, HttpStatusCode.BadRequest,
                     new { error = "Investment terms are invalid." }, cancellationToken);
-            var result = await balances.RecordHistoricalJourneyAsync(session.UserId, balanceId, requestId, name,
-                description, startDate, effectiveDate, payout, terms, version, cancellationToken);
+            var recoveryBody = JsonSerializer.Serialize(new
+            {
+                Name = name,
+                Description = description,
+                GigStartDate = startDate,
+                EffectiveDate = effectiveDate,
+                Payout = payout,
+                Terms = terms
+            });
+            var prepared = await balances.PrepareJourneyRecoveryAsync(session.UserId, balanceId,
+                new JourneyRecoveryRequest(requestId, "create", version, recoveryBody, null), cancellationToken);
+            if (prepared.Status is not (JourneyRecoveryStatus.Prepared or JourneyRecoveryStatus.Completed))
+                return await JsonResponse(request, prepared.Status == JourneyRecoveryStatus.Missing
+                    ? HttpStatusCode.NotFound : HttpStatusCode.Conflict,
+                    new { error = prepared.Status == JourneyRecoveryStatus.Discarded
+                        ? "The recovery request was discarded."
+                        : "Another journey request is unresolved for this balance." }, cancellationToken);
+            var result = await balances.ExecutePreparedJourneyCreationAsync(session.UserId, balanceId, requestId, cancellationToken);
             if (result.Status is HistoricalJourneyWriteStatus.Created or HistoricalJourneyWriteStatus.Replayed && result.Journey is not null)
                 return await JsonResponse(request, result.Status == HistoricalJourneyWriteStatus.Created ? HttpStatusCode.Created : HttpStatusCode.OK,
                     new { id = result.Journey.Id, effectiveDate = result.Journey.EffectiveDate.ToString("yyyy-MM-dd"),
@@ -386,7 +402,15 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         var version = Version(request);
         if (version is null || !Guid.TryParseExact(AuthenticationFunctions.Header(request, "Idempotency-Key"), "D", out var requestId))
             return Response(request, HttpStatusCode.BadRequest);
-        var result = await balances.UndoHistoricalJourneyAsync(session.UserId, balanceId, journeyId, requestId, version, cancellationToken);
+        var prepared = await balances.PrepareJourneyRecoveryAsync(session.UserId, balanceId,
+            new JourneyRecoveryRequest(requestId, "undo", version, null, journeyId), cancellationToken);
+        if (prepared.Status is not (JourneyRecoveryStatus.Prepared or JourneyRecoveryStatus.Completed))
+            return await JsonResponse(request, prepared.Status == JourneyRecoveryStatus.Missing
+                ? HttpStatusCode.NotFound : HttpStatusCode.Conflict,
+                new { error = prepared.Status == JourneyRecoveryStatus.Discarded
+                    ? "The recovery request was discarded."
+                    : "Another journey request is unresolved for this balance." }, cancellationToken);
+        var result = await balances.ExecutePreparedJourneyUndoAsync(session.UserId, balanceId, requestId, cancellationToken);
         if (result.Status is HistoricalJourneyUndoStatus.Undone or HistoricalJourneyUndoStatus.Replayed && result.Undo is not null)
             return await JsonResponse(request, HttpStatusCode.OK,
                 new { journeyId = result.Undo.JourneyId, undoneAt = result.Undo.UndoneAt,
@@ -401,6 +425,140 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
             HistoricalJourneyUndoStatus.ReceiptLimitReached => await JsonResponse(request, HttpStatusCode.Conflict,
                 new { error = "The profile has reached its financial receipt limit." }, cancellationToken),
             _ => throw new InvalidOperationException("The historical journey undo result is invalid.")
+        };
+    }
+
+    [Function("GetHistoricalJourneyRecovery")]
+    public async Task<HttpResponseData> GetHistoricalJourneyRecovery(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "get", Route = "balances/{balanceId}/historical-journeys/recovery")] HttpRequestData request,
+        string balanceId, CancellationToken cancellationToken)
+    {
+        var session = await Session(request, cancellationToken);
+        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
+        if (!IsId(balanceId)) return Response(request, HttpStatusCode.NotFound);
+        var result = await balances.GetJourneyRecoveryAsync(session.UserId, balanceId, cancellationToken);
+        return result.Status switch
+        {
+            JourneyRecoveryStatus.Missing => Response(request, HttpStatusCode.NotFound),
+            JourneyRecoveryStatus.Prepared or JourneyRecoveryStatus.Completed when result.Request is not null =>
+                await JsonResponse(request, HttpStatusCode.OK, new
+                {
+                    requestId = result.Request.RequestId,
+                    operation = result.Request.Operation,
+                    version = result.Request.Version,
+                    body = result.Request.Body,
+                    journeyId = result.Request.JourneyId,
+                    completed = result.Status == JourneyRecoveryStatus.Completed
+                }, cancellationToken),
+            JourneyRecoveryStatus.Conflict => await JsonResponse(request, HttpStatusCode.Conflict,
+                new { error = "The recovery record is inconsistent." }, cancellationToken),
+            _ => throw new InvalidOperationException("The journey recovery result is invalid.")
+        };
+    }
+
+    [Function("PrepareHistoricalJourneyRecovery")]
+    public async Task<HttpResponseData> PrepareHistoricalJourneyRecovery(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "balances/{balanceId}/historical-journeys/recovery")] HttpRequestData request,
+        string balanceId, CancellationToken cancellationToken)
+    {
+        var session = await Session(request, cancellationToken);
+        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
+        if (!AuthorizedWrite(request)) return Response(request, HttpStatusCode.Forbidden);
+        if (!FinancialWritesEnabled() || !HistoricalJourneyEnabled())
+            return await JsonResponse(request, HttpStatusCode.ServiceUnavailable,
+                new { error = "Historical journey recovery is not enabled." }, cancellationToken);
+        if (!IsId(balanceId)) return Response(request, HttpStatusCode.NotFound);
+        try
+        {
+            using var json = JsonDocument.Parse(await ReadJson(request, cancellationToken));
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("requestId", out var requestIdElement) || requestIdElement.ValueKind != JsonValueKind.String ||
+                !Guid.TryParseExact(requestIdElement.GetString(), "D", out var requestId) ||
+                !root.TryGetProperty("operation", out var operationElement) || operationElement.ValueKind != JsonValueKind.String ||
+                !root.TryGetProperty("version", out var versionElement) || versionElement.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(versionElement.GetString()))
+                return Response(request, HttpStatusCode.BadRequest);
+            var operation = operationElement.GetString();
+            string? body = null;
+            string? journeyId = null;
+            if (operation == "create")
+            {
+                if (!root.TryGetProperty("body", out var bodyElement) || bodyElement.ValueKind != JsonValueKind.String)
+                    return Response(request, HttpStatusCode.BadRequest);
+                body = bodyElement.GetString();
+            }
+            else if (operation == "undo")
+            {
+                if (!root.TryGetProperty("journeyId", out var journeyElement) || journeyElement.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrEmpty(journeyElement.GetString()) || !IsId(journeyElement.GetString()!))
+                    return Response(request, HttpStatusCode.BadRequest);
+                journeyId = journeyElement.GetString();
+            }
+            else
+                return Response(request, HttpStatusCode.BadRequest);
+            var result = await balances.PrepareJourneyRecoveryAsync(session.UserId, balanceId,
+                new JourneyRecoveryRequest(requestId, operation, versionElement.GetString()!, body, journeyId),
+                cancellationToken);
+            return result.Status switch
+            {
+                JourneyRecoveryStatus.Prepared or JourneyRecoveryStatus.Completed =>
+                    await JsonResponse(request, HttpStatusCode.OK,
+                        new { requestId, operation, completed = result.Status == JourneyRecoveryStatus.Completed }, cancellationToken),
+                JourneyRecoveryStatus.Discarded => await JsonResponse(request, HttpStatusCode.Conflict,
+                    new { error = "The recovery request was discarded." }, cancellationToken),
+                JourneyRecoveryStatus.Missing => Response(request, HttpStatusCode.NotFound),
+                _ => await JsonResponse(request, HttpStatusCode.Conflict,
+                    new { error = "The balance already has a different unresolved recovery request." }, cancellationToken)
+            };
+        }
+        catch (JsonException)
+        {
+            return Response(request, HttpStatusCode.BadRequest);
+        }
+    }
+
+    [Function("DiscardHistoricalJourneyRecovery")]
+    public async Task<HttpResponseData> DiscardHistoricalJourneyRecovery(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "delete", Route = "balances/{balanceId}/historical-journeys/recovery/{requestId}")] HttpRequestData request,
+        string balanceId, string requestId, CancellationToken cancellationToken)
+    {
+        var session = await Session(request, cancellationToken);
+        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
+        if (!AuthorizedWrite(request)) return Response(request, HttpStatusCode.Forbidden);
+        if (!IsId(balanceId) || !Guid.TryParseExact(requestId, "D", out var id))
+            return Response(request, HttpStatusCode.NotFound);
+        var result = await balances.DiscardJourneyRecoveryAsync(session.UserId, balanceId, id, cancellationToken);
+        return result.Status switch
+        {
+            JourneyRecoveryStatus.Discarded => await JsonResponse(request, HttpStatusCode.OK,
+                new { requestId = id, discarded = true }, cancellationToken),
+            JourneyRecoveryStatus.Completed => await JsonResponse(request, HttpStatusCode.Conflict,
+                new { error = "The request already completed." }, cancellationToken),
+            JourneyRecoveryStatus.Missing => Response(request, HttpStatusCode.NotFound),
+            _ => await JsonResponse(request, HttpStatusCode.Conflict,
+                new { error = "The recovery request changed." }, cancellationToken)
+        };
+    }
+
+    [Function("AcknowledgeHistoricalJourneyRecovery")]
+    public async Task<HttpResponseData> AcknowledgeHistoricalJourneyRecovery(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "balances/{balanceId}/historical-journeys/recovery/{requestId}/acknowledge")] HttpRequestData request,
+        string balanceId, string requestId, CancellationToken cancellationToken)
+    {
+        var session = await Session(request, cancellationToken);
+        if (session is null) return Response(request, HttpStatusCode.Unauthorized);
+        if (!AuthorizedWrite(request)) return Response(request, HttpStatusCode.Forbidden);
+        if (!IsId(balanceId) || !Guid.TryParseExact(requestId, "D", out var id))
+            return Response(request, HttpStatusCode.NotFound);
+        var result = await balances.AcknowledgeJourneyRecoveryAsync(session.UserId, balanceId, id, cancellationToken);
+        return result.Status switch
+        {
+            JourneyRecoveryStatus.Completed => await JsonResponse(request, HttpStatusCode.OK,
+                new { requestId = id, acknowledged = true }, cancellationToken),
+            JourneyRecoveryStatus.Missing => Response(request, HttpStatusCode.NotFound),
+            _ => await JsonResponse(request, HttpStatusCode.Conflict,
+                new { error = "The recovery request is not completed or changed." }, cancellationToken)
         };
     }
 
@@ -638,9 +796,20 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         var type = investmentTypes.FindValid(investment.Type, investment.Terms)
             ?? throw new InvalidOperationException("The stored investment is invalid.");
         body["terms"] = type.Describe(investment.Terms);
-        decimal? value = null;
-        DateOnly? valuationDate = null;
+        var (value, reason) = ValueInvestment(investment, type, asOf);
+        var valuationDate = value.HasValue ? asOf : (DateOnly?)null;
+        body["valuationAvailable"] = value.HasValue;
+        body["currentValue"] = value.HasValue ? Amount(value.Value) : null;
+        body["growth"] = value.HasValue ? Amount(value.Value - investment.Principal) : null;
+        body["valuationAsOf"] = valuationDate?.ToString("yyyy-MM-dd");
+        body["valuationUnavailableReason"] = reason;
+        return body;
+    }
+
+    private static (decimal? Value, string? Reason) ValueInvestment(Investment investment, IInvestmentType type, DateOnly asOf)
+    {
         string? reason = null;
+        decimal? value = null;
         if (investment.State == InvestmentState.Unfunded)
             reason = "This investment is not funded.";
         else if (investment.FundedOn is null || investment.FundedOn > asOf ||
@@ -655,8 +824,6 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
                 value = type.Value(investment.Terms, investment.Principal, investment.FundedOn.Value, asOf).Amount;
                 if (value is null)
                     reason = "Valuation is unavailable for this investment type.";
-                else
-                    valuationDate = asOf;
             }
             catch (OverflowException)
             {
@@ -665,12 +832,7 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
         }
         else
             reason = "The investment state cannot be valued.";
-        body["valuationAvailable"] = value.HasValue;
-        body["currentValue"] = value.HasValue ? Amount(value.Value) : null;
-        body["growth"] = value.HasValue ? Amount(value.Value - investment.Principal) : null;
-        body["valuationAsOf"] = valuationDate?.ToString("yyyy-MM-dd");
-        body["valuationUnavailableReason"] = reason;
-        return body;
+        return (value, reason);
     }
 
     private static object FormatGig(Gig gig) => new
@@ -718,11 +880,75 @@ public sealed class BalanceFunctions(AuthenticationService authentication, IBala
 
     private static string Amount(decimal value) => value.ToString("0.00", CultureInfo.InvariantCulture);
 
-    private object Format(Balance balance) => new
+    private async Task<HttpResponseData> BalanceResponse(HttpRequestData request, string ownerId, Balance balance,
+        CancellationToken cancellationToken)
+    {
+        if (balance.Currency is null)
+            return await JsonResponse(request, HttpStatusCode.OK, Format(balance), cancellationToken);
+
+        var asOf = DateOnly.FromDateTime(timeProvider.GetUtcNow().UtcDateTime);
+        var seenTokens = new HashSet<string>();
+        string? token = null;
+        decimal total = 0;
+        string? reason = null;
+        for (var pages = 0; ; pages++)
+        {
+            if (pages == 500 || (token is not null && !seenTokens.Add(token)))
+            {
+                reason = "The complete investment list could not be loaded.";
+                break;
+            }
+            var page = await balances.ListInvestmentsAsync(ownerId, balance.Id, token, cancellationToken);
+            if (page is null)
+                return Response(request, HttpStatusCode.NotFound);
+            foreach (var investment in page.Items)
+            {
+                if (investment.State is InvestmentState.Unfunded or InvestmentState.Closed)
+                    continue;
+                var type = investmentTypes.FindValid(investment.Type, investment.Terms);
+                if (type is null)
+                {
+                    reason = "The investment's terms cannot be valued.";
+                    break;
+                }
+                var (value, unavailable) = ValueInvestment(investment, type, asOf);
+                if (!value.HasValue)
+                {
+                    reason = unavailable;
+                    break;
+                }
+                try { total = checked(total + value.Value); }
+                catch (OverflowException) { reason = "The calculated total exceeds the supported range."; break; }
+            }
+            if (reason is not null || page.ContinuationToken is null)
+                break;
+            token = page.ContinuationToken;
+        }
+
+        var latest = await balances.GetAsync(ownerId, balance.Id, cancellationToken);
+        if (latest is null) return Response(request, HttpStatusCode.NotFound);
+        if (latest.Version != balance.Version)
+            reason = "The balance changed while calculating totals. Refresh to try again.";
+        decimal? netWorth = null;
+        if (reason is null)
+        {
+            try { netWorth = checked(latest.Cash + total); }
+            catch (OverflowException) { reason = "The calculated total exceeds the supported range."; }
+        }
+        return await JsonResponse(request, HttpStatusCode.OK,
+            Format(latest, reason is null ? total : null, netWorth, reason is null ? asOf : null, reason), cancellationToken);
+    }
+
+    private object Format(Balance balance, decimal? investmentTotal = null, decimal? netWorth = null,
+        DateOnly? asOf = null, string? reason = null) => new
     {
         id = balance.Id, profileId = balance.ProfileId, currency = balance.Currency,
-        cash = Amount(balance.Cash), netWorth = (string?)null,
-        netWorthAvailable = false, valuationUnavailableReason = "Investment valuation is not available yet.",
+        cash = Amount(balance.Cash), netWorth = netWorth.HasValue ? Amount(netWorth.Value) : null,
+        netWorthAvailable = netWorth.HasValue,
+        investmentTotal = investmentTotal.HasValue ? Amount(investmentTotal.Value) : null,
+        investmentTotalAvailable = investmentTotal.HasValue,
+        valuationAsOf = asOf?.ToString("yyyy-MM-dd"),
+        valuationUnavailableReason = reason ?? (netWorth.HasValue ? null : "Investment valuation is not available yet."),
         financialWritesEnabled = FinancialWritesEnabled(),
         historicalJourneyEnabled = FinancialWritesEnabled() && HistoricalJourneyEnabled(),
         version = balance.Version

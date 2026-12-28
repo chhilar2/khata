@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import HistoricalJourney from './HistoricalJourney';
+import CoreMoneyActions from './CoreMoneyActions';
 
 async function getJson(url, signal, chronological = false) {
   const response = await fetch(url, { cache: 'no-store', signal });
@@ -146,7 +147,7 @@ function MoreButton({ page, name }) {
   );
 }
 
-function Investments({ balance, currency, detailed, profileId, revision, journey }) {
+function Investments({ balance, currency, detailed, profileId, revision, journey, core }) {
   const balanceId = balance.id;
   const page = usePage(`/api/balances/${encodeURIComponent(balanceId)}/investments`, revision);
   return (
@@ -185,12 +186,17 @@ function Investments({ balance, currency, detailed, profileId, revision, journey
           {detailed && investment.kind === 'fixed-rate' && investment.terms && (
             <p className="story-small">{investment.terms.annualRatePercent}% annual rate · {label(investment.terms.compounding)}</p>
           )}
+          {investment.state === 'unfunded' && investment.kind === 'fixed-rate' && core.enabled &&
+            <button className="story-link" type="button" disabled={core.blocked}
+              onClick={() => core.startFunding(investment)}>Fund investment</button>}
           {investment.journeyId && journey.enabled && <button className="story-link" type="button" disabled={journey.blocked}
             onClick={() => journey.remove({ id: investment.journeyId, type: 'investment', resourceId: investment.id, amount: investment.principal, date: investment.fundedOn,
               rate: investment.terms?.annualRatePercent, compounding: investment.terms?.compounding })}>Remove historical journey</button>}
         </li>;
       })}</ul>}
       <MoreButton page={page} name="investments" />
+      {core.enabled && <div className="story-panel-link"><button className="button" type="button" disabled={core.blocked}
+        onClick={core.startInvestment}>Add investment</button></div>}
       {currency !== 'USD' ? <div className="notice story-panel-link" role="alert">
         Investments require a USD balance. {currency ? `This balance uses ${currency}.` : 'No balance currency is set.'}{' '}
         <a href={`/portal?view=profiles&edit=${encodeURIComponent(profileId)}`}>Edit profile currency</a>.
@@ -202,7 +208,7 @@ function Investments({ balance, currency, detailed, profileId, revision, journey
   );
 }
 
-function Gigs({ balanceId, currency, revision, journey }) {
+function Gigs({ balanceId, currency, revision, journey, core }) {
   const page = usePage(`/api/balances/${encodeURIComponent(balanceId)}/gigs`, revision);
   return (
     <section className="story-panel" aria-labelledby="gigs-title">
@@ -213,11 +219,16 @@ function Gigs({ balanceId, currency, revision, journey }) {
           <div className="story-row"><strong>{gig.name}</strong><span className="story-badge story-badge-sand">{label(gig.state)}</span></div>
           <p className="story-muted story-small">Virtual payout: {money(gig.payout, currency)}{gig.startDate && ` · Started ${dateLabel(gig.startDate)}`}</p>
           {gig.description && <p className="story-small">{gig.description}</p>}
+          {['planned', 'inprogress'].includes(gig.state) && core.enabled &&
+            <button className="story-link" type="button" disabled={core.blocked}
+              onClick={() => core.completeGig(gig)}>Complete gig</button>}
           {gig.journeyId && journey.enabled && <button className="story-link" type="button" disabled={journey.blocked}
             onClick={() => journey.remove({ id: gig.journeyId, type: 'gig', resourceId: gig.id, name: gig.name, amount: gig.payout, date: gig.completedOn })}>Remove historical journey</button>}
         </li>
       ))}</ul>}
       <MoreButton page={page} name="gigs" />
+      {core.enabled && <div className="story-panel-link"><button className="button" type="button" disabled={core.blocked}
+        onClick={core.startGig}>Add gig</button></div>}
     </section>
   );
 }
@@ -253,6 +264,9 @@ export default function ProfileStoryPage({ profileId, investmentsPage, session }
   const profileUrl = `/portal?view=profile&id=${encodeURIComponent(profileId ?? '')}`;
   const editUrl = `/portal?view=profiles&edit=${encodeURIComponent(profileId ?? '')}`;
   const currency = balance.data?.currency;
+  const totalAvailable = balance.data?.investmentTotalAvailable === true && validAmount(balance.data.investmentTotal);
+  const netWorthAvailable = balance.data?.netWorthAvailable === true && validAmount(balance.data.netWorth);
+  const totalDate = dateLabel(balance.data?.valuationAsOf);
   const [revision, setRevision] = useState(0);
 
   return (
@@ -279,27 +293,41 @@ export default function ProfileStoryPage({ profileId, investmentsPage, session }
                         <div className="story-hero">
                           <div className="story-row"><div>
                             <p className="story-eyebrow">{investmentsPage ? 'Investment total' : 'The big picture'}</p>
-                            <p className="story-amount">{!investmentsPage && balance.data.netWorthAvailable && balance.data.netWorth != null
-                              ? money(balance.data.netWorth, currency) : 'Unavailable'}</p>
-                            <p className="story-muted">{investmentsPage ? 'Total investment value is not available yet. See individual investments below.' : 'Total net worth'}
-                              {!investmentsPage && !balance.data.netWorthAvailable && ' · total investment value is not available yet.'}</p>
+                            <p className="story-amount">{investmentsPage
+                              ? (totalAvailable ? money(balance.data.investmentTotal, currency) : 'Unavailable')
+                              : (netWorthAvailable ? money(balance.data.netWorth, currency) : 'Unavailable')}</p>
+                            <p className="story-muted">{investmentsPage ? 'Total investment value' : 'Total net worth'}
+                              {(investmentsPage ? totalAvailable : netWorthAvailable)
+                                ? (totalDate ? ` · as of ${totalDate}` : '')
+                                : ` · ${balance.data.valuationUnavailableReason ?? 'Total investment value is not available yet.'}`}</p>
                           </div><span className="story-sprout" aria-hidden="true">🌱</span></div>
                           {!investmentsPage && <div className="story-balance"><div><span>Ready to use</span>
                             <strong>{balance.data.currency ? `${money(balance.data.cash, currency)} cash` : 'Currency not set'}</strong></div>
-                            <div><span>Growing</span><strong>Total investment value unavailable</strong></div></div>}
+                            <div><span>Growing</span><strong>{totalAvailable
+                              ? `${money(balance.data.investmentTotal, currency)} invested`
+                              : 'Total investment value unavailable'}</strong></div></div>}
                         </div>
                         <p className="story-footnote">These are virtual records, not real accounts or money. {!balance.data.financialWritesEnabled && 'Financial actions are not available yet.'}</p>
                         <HistoricalJourney key={balance.data.id} balance={balance.data} session={session} onChanged={async () => {
                           setRevision(value => value + 1);
                           await balance.refresh();
                         }}>
-                          {journey => <>
-                            <div className={investmentsPage ? 'story-stack' : 'story-grid'}>
-                              <Investments balance={balance.data} currency={currency} detailed={investmentsPage} profileId={profileId} revision={revision} journey={journey} />
-                              {!investmentsPage && <Gigs balanceId={balance.data.id} currency={currency} revision={revision} journey={journey} />}
-                            </div>
-                            {!investmentsPage && <Ledger balanceId={balance.data.id} currency={currency} revision={revision} />}
-                          </>}
+                          {journey => <CoreMoneyActions key={balance.data.id} balance={balance.data} session={session} onChanged={async () => {
+                            setRevision(value => value + 1);
+                            await balance.refresh();
+                          }}>
+                            {core => {
+                              const coreControls = { ...core, blocked: core.blocked || journey.blocked };
+                              const journeyControls = { ...journey, blocked: journey.blocked || core.blocked };
+                              return <>
+                                <div className={investmentsPage ? 'story-stack' : 'story-grid'}>
+                                  <Investments balance={balance.data} currency={currency} detailed={investmentsPage} profileId={profileId} revision={revision} journey={journeyControls} core={coreControls} />
+                                  {!investmentsPage && <Gigs balanceId={balance.data.id} currency={currency} revision={revision} journey={journeyControls} core={coreControls} />}
+                                </div>
+                                {!investmentsPage && <Ledger balanceId={balance.data.id} currency={currency} revision={revision} />}
+                              </>;
+                            }}
+                          </CoreMoneyActions>}
                         </HistoricalJourney>
                         {investmentsPage && <p className="story-note"><strong>About transfers:</strong> Closing investments and market-linked funding and prices are not available yet.</p>}
                       </>

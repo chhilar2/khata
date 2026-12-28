@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Khata.Application;
 using Khata.Infrastructure;
 using Khata.Investments;
@@ -13,6 +14,8 @@ using JourneyDocument = Khata.Infrastructure.CosmosBalanceStore.HistoricalJourne
 using JourneyAudit = Khata.Infrastructure.CosmosBalanceStore.HistoricalJourneyAudit;
 using Receipt = Khata.Infrastructure.CosmosBalanceStore.MutationReceipt;
 using RecoveryRequest = Khata.Infrastructure.CosmosBalanceStore.JourneyRecoveryRequest;
+using RecoverySlot = Khata.Infrastructure.CosmosBalanceStore.JourneyRecoverySlot;
+using RecoveryMarker = Khata.Infrastructure.CosmosBalanceStore.JourneyRecoveryMarker;
 
 namespace Khata.UnitTests;
 
@@ -40,6 +43,35 @@ public class HistoricalJourneyStoreTests
 
         await Assert.ThrowsAsync<ArgumentException>(() => store.PrepareJourneyRecoveryAsync("owner", BalanceId, request, default));
         container.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task RecoveryExecutionRejectsMalformedPreparedBodyWithoutWriting()
+    {
+        var balance = new BalanceDocument { Id = BalanceId, OwnerId = "owner", ProfileId = ProfileId, Currency = "USD" };
+        var container = SetupContainer(balance);
+        var request = new RecoveryRequest(RequestId, "create", "\"balance\"", "{invalid", null);
+        var slot = new RecoverySlot
+        {
+            Id = "historical-journey-recovery-" + BalanceId, OwnerId = "owner", ProfileId = ProfileId,
+            BalanceId = BalanceId, Request = request
+        };
+        var marker = new RecoveryMarker
+        {
+            Id = "historical-journey-recovery-request-" + RequestId.ToString("N"), OwnerId = "owner",
+            ProfileId = ProfileId, BalanceId = BalanceId, Status = "pending",
+            Fingerprint = AuthenticationService.Hash(JsonSerializer.Serialize(new { balanceId = BalanceId, request }))
+        };
+        container.Setup(c => c.ReadItemAsync<RecoverySlot>(slot.Id, new PartitionKey("owner"),
+            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>())).ReturnsAsync(Item(slot, "\"slot\""));
+        container.Setup(c => c.ReadItemAsync<RecoveryMarker>(marker.Id, new PartitionKey("owner"),
+            It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>())).ReturnsAsync(Item(marker, "\"marker\""));
+
+        var result = await new CosmosBalanceStore(container.Object, new FixedClock())
+            .ExecutePreparedJourneyCreationAsync("owner", BalanceId, RequestId, default);
+
+        Assert.Equal(HistoricalJourneyWriteStatus.ValidationFailed, result.Status);
+        container.Verify(c => c.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
     }
 
     [Fact]

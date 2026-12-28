@@ -28,6 +28,16 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: src/Khata.Web/package-lock.json
+      - name: Validate development feature settings
+        id: features
+        run: |
+          jq -e 'type == "object" and
+            (.financialFeaturesEnabled | type == "boolean") and
+            (.historicalJourneyEnabled | type == "boolean") and
+            (.historicalJourneyEnabled == false or .financialFeaturesEnabled == true)' \
+            infra/development.settings.json > /dev/null
+          echo "financial=$(jq -r '.financialFeaturesEnabled' infra/development.settings.json)" >> "$GITHUB_OUTPUT"
+          echo "historical=$(jq -r '.historicalJourneyEnabled' infra/development.settings.json)" >> "$GITHUB_OUTPUT"
       - name: Build and test
         run: |
           ./scripts/build.sh
@@ -44,6 +54,7 @@ jobs:
           path: |
             artifacts/api.zip
             src/Khata.Web/dist
+            infra/development.settings.json
           retention-days: 30
       - uses: azure/login@v2
         with:
@@ -70,3 +81,20 @@ jobs:
           test "$status" = 401
           ./scripts/test-e2e.sh
           echo 'Manual Google sign-in and logout verification is still required.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Apply development feature settings
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          FUNCTION_APP: ${{ vars.AZURE_FUNCTION_APP }}
+          FINANCIAL_ENABLED: ${{ steps.features.outputs.financial }}
+          HISTORICAL_ENABLED: ${{ steps.features.outputs.historical }}
+          KHATA_API_BASE_URL: ${{ vars.KHATA_ORIGIN }}
+        run: |
+          az functionapp config appsettings set --resource-group "$RESOURCE_GROUP" --name "$FUNCTION_APP" \
+            --settings "FinancialFeatures__Enabled=$FINANCIAL_ENABLED" "HistoricalJourney__Enabled=$HISTORICAL_ENABLED" \
+            --output none
+          az functionapp config appsettings list --resource-group "$RESOURCE_GROUP" --name "$FUNCTION_APP" \
+            --query "[?name=='FinancialFeatures__Enabled' || name=='HistoricalJourney__Enabled'].{name:name,value:value}" \
+            --output json | jq -e --arg financial "$FINANCIAL_ENABLED" --arg historical "$HISTORICAL_ENABLED" \
+            'any(.[]; .name == "FinancialFeatures__Enabled" and .value == $financial) and
+             any(.[]; .name == "HistoricalJourney__Enabled" and .value == $historical)' > /dev/null
+          curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors "$KHATA_API_BASE_URL/api/health"

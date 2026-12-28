@@ -283,17 +283,18 @@ The workflow retains old hashed assets but does not deploy arbitrary Vite
 
 Development feature settings are checked in at
 [`infra/development.settings.json`](../infra/development.settings.json).
-Both `financialFeaturesEnabled` and `historicalJourneyEnabled` default to
-`false`; historical journeys require both to be `true`. Edit the booleans,
+`financialFeaturesEnabled` is `true` for development testing, while
+`historicalJourneyEnabled` is `false`; historical journeys require both to be
+`true`. The application's default remains disabled. Edit the booleans,
 merge to `main` and run **Deploy development** to apply them after the API and
 frontend deploy and the initial checks pass. The workflow validates the
 settings, verifies the applied values and checks health after the app restarts.
 The infrastructure template also reads this file, so an infrastructure
 deployment applies the same settings. A failed deployment can leave the API
 or frontend updated without applying the new flag values; inspect and resolve
-the failure before retrying. Avoid enabling either flag until the
+the failure before retrying. Development data is for testing; review the
 remaining implementation, verification and rollout precautions in
-[profile progress](./designs/Profiles/progress.md) are complete. Deployment
+[profile progress](./designs/Profiles/progress.md) before release. Deployment
 does not itself drain older API versions or verify financial workflows.
 
 The static website is public. Do not put user data, tokens, local settings or

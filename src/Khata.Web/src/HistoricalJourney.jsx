@@ -104,6 +104,48 @@ export default function HistoricalJourney({ balance, session, onChanged, childre
     workflow.current?.querySelector('[data-journey-heading]')?.focus();
   }, [mode, Boolean(recovery.request), Boolean(recovery.error)]);
 
+  useEffect(() => {
+    let active = true;
+    async function loadServerRecovery() {
+      try {
+        const response = await fetch(`${endpoint}/recovery`, { cache: 'no-store' });
+        if (!active || response.status === 401) {
+          if (response.status === 401) window.location.replace('/');
+          return;
+        }
+        if (response.status !== 200) return;
+        const result = await response.json();
+        if (!uuid.test(result.requestId) || !['create', 'undo'].includes(result.operation) ||
+            typeof result.version !== 'string' || !result.version ||
+            (result.operation === 'create' && typeof result.body !== 'string') ||
+            (result.operation === 'undo' && !id.test(result.journeyId))) return;
+        if (result.completed) {
+          await fetch(`${endpoint}/recovery/${encodeURIComponent(result.requestId)}/acknowledge`, {
+            method: 'POST',
+            headers: { 'X-CSRF-Token': session.csrfToken },
+          });
+          sessionStorage.removeItem(storageKey);
+          setRecovery({ request: null, error: '' });
+          return;
+        }
+        const serverRequest = {
+          type: result.operation,
+          key: result.requestId,
+          version: result.version,
+          ...(result.operation === 'create'
+            ? { body: result.body }
+            : { journeyId: result.journeyId }),
+        };
+        sessionStorage.setItem(storageKey, JSON.stringify(serverRequest));
+        setRecovery({ request: serverRequest, error: '' });
+      } catch {
+        // Keep the exact tab-local recovery request when server recovery is unavailable.
+      }
+    }
+    if (enabled) loadServerRecovery();
+    return () => { active = false; };
+  }, [balance.id, enabled, storageKey, endpoint]);
+
   function start() {
     if (!enabled || blocked) return;
     setFields(emptyFields);
@@ -230,6 +272,14 @@ export default function HistoricalJourney({ balance, session, onChanged, childre
         const result = await response.json();
         if (request.type === 'create' ? !id.test(result.id) : result.journeyId !== request.journeyId)
           throw new Error('Invalid confirmation');
+        try {
+          await fetch(`${endpoint}/recovery/${encodeURIComponent(request.key)}/acknowledge`, {
+            method: 'POST',
+            headers: { 'X-CSRF-Token': session.csrfToken },
+          });
+        } catch {
+          // The slot remains completed on the server and can be acknowledged later.
+        }
         sessionStorage.removeItem(storageKey);
         setRecovery({ request: null, error: '' });
         setMode(request.type === 'create' ? 'created' : 'removed');
@@ -247,8 +297,6 @@ export default function HistoricalJourney({ balance, session, onChanged, childre
         } catch {
           detail = '';
         }
-        sessionStorage.removeItem(storageKey);
-        setRecovery({ request: null, error: '' });
         setNeedsRefresh(response.status !== 400);
         setMode('failure');
         setError(detail || (response.status === 400 ? 'The journey details were not accepted.' :
@@ -266,8 +314,29 @@ export default function HistoricalJourney({ balance, session, onChanged, childre
     }
   }
 
-  function discardRecovery() {
+  async function discardRecovery() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setSaving(true);
     try {
+      if (recovery.request) {
+        const response = await fetch(`${endpoint}/recovery/${encodeURIComponent(recovery.request.key)}`, {
+          method: 'DELETE',
+          headers: { 'X-CSRF-Token': session.csrfToken },
+        });
+        if (response.status === 401) {
+          window.location.replace('/');
+          return;
+        }
+        if (response.status === 409) {
+          setError('This request already completed or changed. Reload activity before clearing recovery.');
+          return;
+        }
+        if (response.status !== 200 && response.status !== 404) {
+          setError('Unable to discard the server recovery request. Try again.');
+          return;
+        }
+      }
       sessionStorage.removeItem(storageKey);
       setRecovery({ request: null, error: '' });
       setConfirmDiscard(false);
@@ -276,6 +345,9 @@ export default function HistoricalJourney({ balance, session, onChanged, childre
       setError('Recovery was cleared. Reload and inspect the latest activity before making another change.');
     } catch {
       setError('Recovery information could not be cleared. Check browser storage and try again.');
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
     }
   }
 
