@@ -66,7 +66,8 @@ From the repository root:
 
 ```bash
 ./scripts/build.sh       # restore and build the .NET solution and React app
-./scripts/test.sh        # run unit tests
+./scripts/test.sh        # run .NET unit tests
+npm --prefix src/Khata.Web test  # run frontend tests after installing dependencies
 ./scripts/publish.sh     # publish API and build frontend
 ```
 

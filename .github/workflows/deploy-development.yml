@@ -42,6 +42,7 @@ jobs:
         run: |
           ./scripts/build.sh
           ./scripts/test.sh
+          npm --prefix src/Khata.Web test
           ./scripts/publish.sh
       - name: Package API
         run: |

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 const amountPattern = /^\d{1,16}(?:\.\d{1,2})?$/;
 const frequencies = { annually: 'Annual compounding', quarterly: 'Quarterly compounding', monthly: 'Monthly compounding', daily: 'Daily compounding', simple: 'Simple interest' };
@@ -15,7 +15,7 @@ function readPending(key) {
     const saved = sessionStorage.getItem(key);
     if (saved === null) return { request: null, error: '' };
     const request = JSON.parse(saved);
-    if (!request || !['gig-create', 'gig-complete', 'investment-create', 'investment-fund'].includes(request.kind) ||
+    if (!request || !['gig-create', 'gig-complete', 'investment-create', 'investment-fund', 'cash-deposit', 'cash-withdrawal'].includes(request.kind) ||
         typeof request.key !== 'string' || typeof request.version !== 'string' ||
         typeof request.body !== 'string' || typeof request.path !== 'string' ||
         !request.path.startsWith('/api/balances/') || !['POST', 'PUT'].includes(request.method))
@@ -36,9 +36,14 @@ export default function CoreMoneyActions({ balance, session, onChanged, children
   const [busy, setBusy] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const inFlight = useRef(false);
+  const actionTitle = useRef(null);
   const enabled = balance.financialWritesEnabled === true && balance.currency === 'USD';
   const blocked = busy || Boolean(pending.request || pending.error) || Boolean(mode);
   const base = `/api/balances/${encodeURIComponent(balance.id)}`;
+
+  useEffect(() => {
+    if (mode === 'cash-deposit' || mode === 'cash-withdrawal') actionTitle.current?.focus();
+  }, [mode]);
 
   function startGig() {
     setFields({ name: '', description: '', startDate: new Date().toISOString().slice(0, 10), payout: '', state: 'completed' });
@@ -57,6 +62,12 @@ export default function CoreMoneyActions({ balance, session, onChanged, children
     setFields({ amount: '' });
     setMessage('');
     setMode('fund');
+  }
+
+  function startCash(operation) {
+    setFields({ amount: '' });
+    setMessage('');
+    setMode(`cash-${operation}`);
   }
 
   async function send(request) {
@@ -92,6 +103,8 @@ export default function CoreMoneyActions({ balance, session, onChanged, children
       }
       const result = await response.json();
       if ((request.kind === 'investment-fund' && result.destination?.id !== request.resourceId) ||
+          (request.kind.startsWith('cash-') && (result.balanceId !== balance.id ||
+            result.operation !== request.kind.slice(5))) ||
           (request.kind !== 'investment-fund' && typeof result.id !== 'string'))
         throw new Error('Invalid confirmation');
       sessionStorage.removeItem(storageKey);
@@ -102,9 +115,11 @@ export default function CoreMoneyActions({ balance, session, onChanged, children
         ? 'Investment created, not funded. Choose “Fund investment” below to move cash into it.'
         : request.kind === 'investment-fund'
           ? 'Investment funded.'
-          : request.kind === 'gig-complete' || JSON.parse(request.body).state === 'completed'
-            ? 'Gig completed and payout added to cash.'
-            : 'Gig saved.');
+          : request.kind === 'cash-deposit' ? 'Virtual cash deposited.'
+            : request.kind === 'cash-withdrawal' ? 'Virtual cash withdrawn.'
+              : request.kind === 'gig-complete' || JSON.parse(request.body).state === 'completed'
+                ? 'Gig completed and payout added to cash.'
+                : 'Gig saved.');
       try {
         await onChanged();
       } catch {
@@ -153,6 +168,22 @@ export default function CoreMoneyActions({ balance, session, onChanged, children
       }
       begin('investment-create', `${base}/investments`, 'POST', balance.version, {
         kind: 'fixed-rate', annualRatePercent: fields.annualRatePercent, compounding: fields.compounding,
+      });
+    } else if (mode === 'cash-deposit' || mode === 'cash-withdrawal') {
+      const value = cents(fields.amount);
+      if (!value) {
+        setMessage('Enter a positive amount with at most two decimal places.');
+        return;
+      }
+      if (mode === 'cash-withdrawal') {
+        const available = cents(balance.cash);
+        if (!available || value > available) {
+          setMessage('Enter an amount no greater than the available cash.');
+          return;
+        }
+      }
+      begin(mode, `${base}/ledger`, 'POST', balance.version, {
+        operation: mode === 'cash-deposit' ? 'deposit' : 'withdrawal', amount: fields.amount,
       });
     } else if (mode === 'fund') {
       const value = cents(fields.amount);
@@ -204,7 +235,9 @@ export default function CoreMoneyActions({ balance, session, onChanged, children
         <button className="button button-danger" type="button" disabled={busy} onClick={clearPending}>I checked; clear request</button>{' '}
         <button className="button button-outline" type="button" onClick={() => setConfirmClear(false)}>Keep request</button></div>}
     </section> : mode ? <section className="story-panel" aria-labelledby="core-action-title">
-      <h2 id="core-action-title">{mode === 'gig' ? 'Add a gig' : mode === 'complete' ? 'Complete this gig?' : mode === 'investment' ? 'Create a fixed-rate investment' : 'Fund investment'}</h2>
+      <h2 id="core-action-title" ref={actionTitle} tabIndex={-1}>{mode === 'gig' ? 'Add a gig' : mode === 'complete' ? 'Complete this gig?' :
+        mode === 'investment' ? 'Create a fixed-rate investment' : mode === 'fund' ? 'Fund investment' :
+          mode === 'cash-deposit' ? 'Add virtual cash' : 'Withdraw virtual cash'}</h2>
       {mode === 'complete' ? <>
         <p>Complete {selected.name} and add its {selected.payout} USD payout to cash?</p>
         {message && <p className="notice" role="alert">{message}</p>}
@@ -233,11 +266,17 @@ export default function CoreMoneyActions({ balance, session, onChanged, children
           <p>Available virtual cash: {balance.cash} USD. Funding moves cash into this investment.</p>
           <div className="field"><label htmlFor="core-amount">Amount to invest (USD)</label><input id="core-amount" name="amount" inputMode="decimal" value={fields.amount} onChange={change} required /></div>
         </>}
+        {(mode === 'cash-deposit' || mode === 'cash-withdrawal') && <>
+          <p>Available virtual cash: {balance.cash} USD. This records a virtual {mode === 'cash-deposit' ? 'deposit' : 'withdrawal'}.</p>
+          <div className="field"><label htmlFor="core-cash-amount">Amount (USD)</label><input id="core-cash-amount" name="amount" inputMode="decimal" value={fields.amount} onChange={change} required /></div>
+        </>}
         {message && <p className="notice" role="alert">{message}</p>}
-        <div className="actions"><button className="button" type="submit" disabled={busy}>{mode === 'gig' ? 'Save gig' : mode === 'investment' ? 'Create investment' : 'Fund investment'}</button>
+        <div className="actions"><button className="button" type="submit" disabled={busy}>{mode === 'gig' ? 'Save gig' :
+          mode === 'investment' ? 'Create investment' : mode === 'fund' ? 'Fund investment' :
+            mode === 'cash-deposit' ? 'Record deposit' : 'Record withdrawal'}</button>
           <button className="button button-outline" type="button" disabled={busy} onClick={() => setMode('')}>Cancel</button></div>
       </form>}
     </section> : message && <p className="notice" role="status">{message}</p>}
-    {children({ enabled, blocked, startGig, startInvestment, startFunding, completeGig })}
+    {children({ enabled, blocked, startGig, startInvestment, startFunding, startCash, completeGig })}
   </>;
 }

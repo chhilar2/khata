@@ -41,8 +41,8 @@ and [deployment guidance](../Deployment/code-deployment-design.md).
   no currency, parents can set it to USD separately in profile editing;
   investment views link there and explain the requirement. Parents can add
   planned or completed gigs, complete planned gigs, create fixed-rate
-  investments and fund unfunded investments from cash when financial writes
-  are enabled.
+  investments, fund unfunded investments, and record virtual cash deposits
+  and withdrawals when financial writes are enabled.
 
 ## Remaining work
 
@@ -107,6 +107,12 @@ See the [investment experience design](./investment-experience-design.md).
 The selected UX direction is **Option A: Story garden**.
 These tasks are not complete and do not authorize enabling financial writes.
 
+- [ ] **Partially implemented:** Parents can record cash deposits and
+  withdrawals from the profile. The UI validates amounts and available cash,
+  and retains exact requests for same-tab retries. Automated UI checks cover
+  invalid and insufficient amounts, server rejection, response validation
+  and retry after reload. The deployed happy path and insufficient-funds
+  validation have been verified; live uncertain-response retry has not.
 - [ ] **Partially implemented:** Owner-scoped investment reads now return
   server-calculated values, growth and UTC valuation dates, or an explicit
   unavailable reason for unsupported valuation, invalid funding details and
@@ -159,6 +165,11 @@ These tasks are not complete and do not authorize enabling financial writes.
 
 ## Last verification
 
+- The development frontend recorded a $1.25 withdrawal and a $1.25 deposit
+  on the synthetic profile. Cash returned to $12.00 and both activity entries
+  persisted after reload. A $12.01 withdrawal was rejected with $12.00
+  available. Five automated frontend tests passed, including a simulated
+  uncertain response and identical retry; that retry was not exercised live.
 - Balance API unit tests cover empty and multi-page totals, unavailable
   valuations, changed balances, repeated tokens and missing currency. The
   frontend production build and full unit suite passed, with nine live Cosmos

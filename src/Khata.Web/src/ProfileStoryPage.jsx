@@ -320,6 +320,12 @@ export default function ProfileStoryPage({ profileId, investmentsPage, session }
                               const coreControls = { ...core, blocked: core.blocked || journey.blocked };
                               const journeyControls = { ...journey, blocked: journey.blocked || core.blocked };
                               return <>
+                                {!investmentsPage && core.enabled && <div className="actions story-cash-actions">
+                                  <button className="button" type="button" disabled={coreControls.blocked}
+                                    onClick={() => core.startCash('deposit')}>Add cash</button>
+                                  <button className="button button-outline" type="button" disabled={coreControls.blocked}
+                                    onClick={() => core.startCash('withdrawal')}>Withdraw cash</button>
+                                </div>}
                                 <div className={investmentsPage ? 'story-stack' : 'story-grid'}>
                                   <Investments balance={balance.data} currency={currency} detailed={investmentsPage} profileId={profileId} revision={revision} journey={journeyControls} core={coreControls} />
                                   {!investmentsPage && <Gigs balanceId={balance.data.id} currency={currency} revision={revision} journey={journeyControls} core={coreControls} />}
